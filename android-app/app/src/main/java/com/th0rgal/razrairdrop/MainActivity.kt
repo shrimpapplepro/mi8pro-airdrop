@@ -18,7 +18,14 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -149,7 +156,13 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+// ---------------------------------------------------------------------------
+// Main screen — laid out like Google Quick Share: one big "ready to receive"
+// hero, a "Who can share with you" picker, incoming requests, nearby devices.
+// Everything technical lives in the Settings sheet behind the gear.
+// ---------------------------------------------------------------------------
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AirDropSettingsScreen(
     onRequestAddTile: () -> Unit,
@@ -164,743 +177,708 @@ private fun AirDropSettingsScreen(
     var scanning by remember { mutableStateOf(false) }
     var scannedPeers by remember { mutableStateOf<List<AirDropPeer>>(emptyList()) }
     var feedback by remember { mutableStateOf<String?>(null) }
+    var showSettings by remember { mutableStateOf(false) }
+    var showRename by remember { mutableStateOf(false) }
 
-    var nameInput by remember { mutableStateOf(state.deviceName) }
-    var dirInput by remember { mutableStateOf(state.downloadDir) }
-    var dirDisplayInput by remember { mutableStateOf(formatFriendlyStoragePath(state.downloadDir)) }
-    var channelInput by remember { mutableIntStateOf(state.channel) }
-    var autoStartInput by remember { mutableStateOf(state.autoStart) }
-    var configDirty by remember { mutableStateOf(false) }
-
-    var showLogsSheet by remember { mutableStateOf(false) }
-    var logsText by remember { mutableStateOf("") }
-
-    fun syncInputsFrom(s: AirDropState) {
-        if (!configDirty) {
-            nameInput = s.deviceName
-            dirInput = s.downloadDir
-            dirDisplayInput = formatFriendlyStoragePath(s.downloadDir)
-            channelInput = s.channel
-            autoStartInput = s.autoStart
-        }
-    }
-
-    fun applyState(s: AirDropState, syncInputs: Boolean = true) {
+    fun applyState(s: AirDropState) {
         state = s
-        if (syncInputs) {
-            syncInputsFrom(s)
-        }
         AirDropBleWake.setDiscoverableActive(context, s.discoverable)
     }
 
-    // Initial live fetch + gentle periodic refresh while screen is visible
     LaunchedEffect(Unit) {
         initialCached?.let { AirDropBleWake.setDiscoverableActive(context, it.discoverable) }
-        val initial = AirDropController.getStatus()
-        applyState(initial)
+        applyState(AirDropController.getStatus())
         while (true) {
             delay(3500)
             if (!busy && !scanning) {
-                val fresh = AirDropController.readCachedState() ?: AirDropController.getStatus()
-                applyState(fresh)
+                applyState(AirDropController.readCachedState() ?: AirDropController.getStatus())
             }
         }
     }
 
-    val effectivePeers = remember(state.peers, scannedPeers) {
+    val peers = remember(state.peers, scannedPeers) {
         val byKey = linkedMapOf<String, AirDropPeer>()
         scannedPeers.forEach { byKey[it.mac ?: it.id] = it }
         state.peers.forEach { p ->
             val key = p.mac ?: p.id
             val existing = byKey[key]
-            if (existing == null) {
-                byKey[key] = p
-            } else {
-                byKey[key] = existing.copy(
-                    name = existing.name.ifBlank { p.name },
-                    rssi = p.rssi ?: existing.rssi,
-                )
-            }
+            byKey[key] = existing?.copy(name = existing.name.ifBlank { p.name }, rssi = p.rssi ?: existing.rssi) ?: p
         }
         byKey.values.toList()
     }
 
-    BoxWithConstraints(
+    val ready = state.moduleInstalled && state.rootAvailable
+    val cardColor = if (palette.isDark) palette.surfaceHover else palette.surface
+
+    fun setMode(mode: ReceiveMode) {
+        if (busy || mode == state.mode) return
+        scope.launch {
+            busy = true
+            feedback = null
+            applyState(AirDropController.setMode(mode, context))
+            busy = false
+        }
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.bg),
     ) {
-        val cutoutPadding = WindowInsets.displayCutout.asPaddingValues()
-        val cutoutBottom = cutoutPadding.calculateBottomPadding()
-        val isWideScreen = maxWidth >= 640.dp
-        val isCoverScreen = !isWideScreen &&
-            (maxHeight < 620.dp || maxWidth < 380.dp || cutoutBottom > 0.dp)
-        val horizontalPad = if (isCoverScreen) 14.dp else 18.dp
-        val bottomSafePad = if (isCoverScreen) 92.dp else 28.dp
-
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = horizontalPad)
-                .padding(top = if (isCoverScreen) 8.dp else 14.dp, bottom = bottomSafePad),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // Top bar
+            // App bar
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp, start = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(
-                                when {
-                                    busy || scanning -> palette.amber
-                                    !state.moduleInstalled || !state.rootAvailable -> palette.red
-                                    state.discoverable -> palette.green
-                                    else -> palette.fgSubtle
-                                }
-                            ),
-                    )
-                    Text(
-                        text = "AirDrop",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = palette.fgStrong,
-                    )
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    IconButton(
-                        onClick = {
-                            scope.launch {
-                                busy = true
-                                applyState(AirDropController.getStatus())
-                                busy = false
-                            }
-                        },
-                        enabled = !busy,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Refresh status",
-                            tint = palette.fgMuted,
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            showLogsSheet = true
-                            scope.launch {
-                                logsText = "Loading logs…"
-                                logsText = AirDropController.readLogs()
-                            }
-                        },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Terminal,
-                            contentDescription = "Daemon logs",
-                            tint = palette.fgMuted,
-                        )
-                    }
+                Text(
+                    text = "AirDrop",
+                    style = MaterialTheme.typography.headlineSmall.copy(fontSize = 24.sp),
+                    color = palette.fgStrong,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = { showSettings = true }) {
+                    Icon(Icons.Rounded.Settings, contentDescription = "Settings", tint = palette.fgMuted)
                 }
             }
 
-            // Hero status card + primary CTA
-            OrbCard {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+            // Hero
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                ReceiveHero(active = state.discoverable && ready, busy = busy)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = when {
+                        !state.rootAvailable -> "Root access needed"
+                        !state.moduleInstalled -> "AirDrop module not installed"
+                        busy -> "Turning on…".takeIf { state.mode == ReceiveMode.OFF } ?: "Updating…"
+                        state.discoverable -> "Ready to receive"
+                        else -> "Receiving is off"
+                    },
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = palette.fgStrong,
+                )
+                Spacer(Modifier.height(4.dp))
+                when {
+                    !state.rootAvailable -> HeroHint("Grant superuser to AirDrop in Magisk")
+                    !state.moduleInstalled -> HeroHint("Flash the AirDrop Magisk module and reboot")
+                    else -> Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable { showRename = true }
+                            .padding(start = 12.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = when {
-                                    !state.rootAvailable -> "Root Required"
-                                    !state.moduleInstalled -> "Module Not Installed"
-                                    busy -> "Updating Radio…"
-                                    state.discoverable -> "Discoverable"
-                                    else -> "Off"
-                                },
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.fgStrong,
-                            )
-                            Text(
-                                text = when {
-                                    !state.rootAvailable -> "Grant su permission in Magisk / KernelSU"
-                                    !state.moduleInstalled -> "Flash razr-airdrop-magisk zip and reboot"
-                                    state.discoverable -> "${state.deviceName} · ${state.mode.label}"
-                                    else -> "AWDL radio idle · Wi-Fi unaffected"
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = palette.fgMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-
-                        if (busy) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(20.dp),
-                                strokeWidth = 2.dp,
-                                color = palette.fgStrong,
-                            )
-                        }
-                    }
-
-                    // Telemetry chips
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        StatusChip(
-                            text = if (state.driverLoaded) "AWDL KO" else "Stock KO",
-                            dotColor = if (state.driverLoaded) palette.green else palette.amber,
+                        Text(
+                            text = "Your device: ${state.deviceName}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.fgMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                        StatusChip(
-                            text = "Ch ${state.channel} · ${state.freq} MHz",
-                            dotColor = if (state.awdlEnabled) palette.blue else palette.fgSubtle,
-                        )
-                        StatusChip(
-                            text = "${effectivePeers.size} peers",
-                            dotColor = if (effectivePeers.isNotEmpty()) palette.green else palette.fgSubtle,
-                        )
-                    }
-
-                    // Primary Monochrome CTA
-                    Button(
-                        onClick = {
-                            scope.launch {
-                                busy = true
-                                feedback = null
-                                applyState(AirDropController.toggle(context))
-                                busy = false
-                            }
-                        },
-                        enabled = !busy && state.moduleInstalled && state.rootAvailable,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.fgStrong,
-                            contentColor = palette.bg,
-                        ),
-                    ) {
+                        Spacer(Modifier.width(6.dp))
                         Icon(
-                            imageVector = if (state.discoverable) Icons.Rounded.WifiTetheringOff else Icons.Rounded.WifiTethering,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = if (state.discoverable) "Turn Off AirDrop" else "Enable AirDrop",
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-
-                    // Error / feedback line
-                    val banner = feedback ?: state.lastError.takeIf { it.isNotBlank() }
-                    if (banner != null) {
-                        Text(
-                            text = banner,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (state.lastError.isNotBlank() && feedback == null) palette.red else palette.fgMuted,
-                            fontFamily = FontFamily.Monospace,
+                            Icons.Rounded.Edit,
+                            contentDescription = "Rename device",
+                            tint = palette.fgMuted,
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }
+                val banner = feedback ?: state.lastError.takeIf { it.isNotBlank() }
+                if (banner != null) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = banner,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.red,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             }
 
-            // Pending incoming Ask-mode request card
+            // Incoming request
             if (state.pendingRequest.isNotBlank()) {
-                OrbCard(borderColor = palette.blue) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        SectionHeader("INCOMING TRANSFER")
-                        Text(
-                            text = state.pendingRequest,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.fgStrong,
-                        )
+                QsCard(color = cardColor) {
+                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Avatar(DeviceKind.OTHER, Icons.Rounded.Download, highlighted = true)
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Incoming",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.fgStrong,
+                                )
+                                Text(
+                                    state.pendingRequest,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.fgMuted,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
                         ) {
-                            OutlinedButton(
+                            TextButton(
                                 onClick = {
                                     scope.launch {
                                         busy = true
                                         AirDropController.declineIncoming(context)
-                                        applyState(AirDropController.getStatus(), syncInputs = false)
+                                        applyState(AirDropController.getStatus())
                                         busy = false
                                     }
                                 },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, palette.red),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = palette.red),
-                            ) {
-                                Text("Decline")
-                            }
+                                enabled = !busy,
+                            ) { Text("Decline", color = palette.blue) }
                             Button(
                                 onClick = {
                                     scope.launch {
                                         busy = true
                                         AirDropController.acceptIncoming(context)
-                                        applyState(AirDropController.getStatus(), syncInputs = false)
-                                        busy = false
-                                    }
-                                },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = palette.green,
-                                    contentColor = Color.White,
-                                ),
-                            ) {
-                                Text("Accept")
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Receiving Mode Segmented Selector
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SectionHeader("RECEIVING MODE")
-                OrbCard(padding = 4.dp) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        ReceiveMode.entries.forEach { mode ->
-                            val selected = state.mode == mode
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (selected) palette.surfaceHover else Color.Transparent)
-                                    .border(
-                                        width = if (selected) 1.dp else 0.dp,
-                                        color = if (selected) palette.border else Color.Transparent,
-                                        shape = RoundedCornerShape(10.dp),
-                                    )
-                                    .clickable(enabled = !busy && state.moduleInstalled) {
-                                        scope.launch {
-                                            busy = true
-                                            feedback = null
-                                            applyState(AirDropController.setMode(mode, context))
-                                            busy = false
-                                        }
-                                    }
-                                    .padding(vertical = 10.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = mode.label,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (selected) palette.fgStrong else palette.fgMuted,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Nearby Peers
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    SectionHeader("NEARBY PEERS")
-                    TextButton(
-                        onClick = {
-                            scope.launch {
-                                scanning = true
-                                feedback = null
-                                val (found, err) = AirDropController.browse(5)
-                                scannedPeers = found
-                                if (err != null) feedback = err
-                                applyState(AirDropController.getStatus(), syncInputs = false)
-                                scanning = false
-                            }
-                        },
-                        enabled = !scanning && !busy && state.moduleInstalled,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    ) {
-                        if (scanning) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 1.8.dp,
-                                color = palette.blue,
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("Scanning…", color = palette.blue, fontSize = 12.sp)
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Radar,
-                                contentDescription = null,
-                                tint = palette.blue,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text("Scan", color = palette.blue, fontSize = 12.sp)
-                        }
-                    }
-                }
-
-                OrbCard {
-                    if (effectivePeers.isEmpty()) {
-                        Text(
-                            text = if (state.discoverable) {
-                                "Listening on AWDL ch ${state.channel} (${state.freq} MHz). Tap Scan to query AirDrop receivers."
-                            } else {
-                                "Enable AirDrop or tap Scan to discover nearby Apple / omdrop devices."
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.fgMuted,
-                        )
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            effectivePeers.forEachIndexed { idx, peer ->
-                                if (idx > 0) HorizontalDivider(color = palette.border, thickness = 1.dp)
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        modifier = Modifier.weight(1f),
-                                    ) {
-                                        Icon(
-                                            imageVector = when (peer.kind) {
-                                                DeviceKind.PHONE -> Icons.Rounded.Smartphone
-                                                DeviceKind.LAPTOP -> Icons.Rounded.LaptopMac
-                                                DeviceKind.TABLET -> Icons.Rounded.TabletMac
-                                                DeviceKind.OTHER -> Icons.Rounded.Devices
-                                            },
-                                            contentDescription = null,
-                                            tint = if (peer.discoveredViaAirDrop) palette.green else palette.fgMuted,
-                                            modifier = Modifier.size(20.dp),
-                                        )
-                                        Column {
-                                            Text(
-                                                text = peer.displayTitle,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = FontWeight.Medium,
-                                                color = palette.fgStrong,
-                                            )
-                                            peer.mac?.let { mac ->
-                                                Text(
-                                                    text = mac,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontSize = 11.sp,
-                                                    color = palette.fgSubtle,
-                                                )
-                                            }
-                                        }
-                                    }
-                                    peer.rssi?.let { rssi ->
-                                        Text(
-                                            text = "$rssi dBm",
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 11.sp,
-                                            color = palette.fgMuted,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Configuration Card
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SectionHeader("CONFIGURATION")
-                OrbCard {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        OutlinedTextField(
-                            value = nameInput,
-                            onValueChange = { nameInput = it; configDirty = true },
-                            label = { Text("Device Name") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(10.dp),
-                        )
-
-                        val internalStorageHint = formatInternalStoragePath(dirInput)
-                        OutlinedTextField(
-                            value = dirDisplayInput,
-                            onValueChange = { typed ->
-                                dirDisplayInput = typed
-                                dirInput = resolveRealStoragePath(typed)
-                                configDirty = true
-                            },
-                            label = { Text("Download Directory") },
-                            supportingText = {
-                                Text(
-                                    text = internalStorageHint,
-                                    fontSize = 11.sp,
-                                    color = palette.fgSubtle,
-                                )
-                            },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(10.dp),
-                        )
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            val normalizedDir = dirInput
-                                .replace(Regex("^/storage/emulated/0"), "/sdcard")
-                                .trimEnd('/')
-                            listOf(
-                                "/sdcard/Download/AirDrop" to "Downloads/AirDrop",
-                                "/sdcard/Download" to "Downloads",
-                            ).forEach { (preset, label) ->
-                                FilterChip(
-                                    selected = normalizedDir == preset,
-                                    onClick = {
-                                        dirInput = preset
-                                        dirDisplayInput = label
-                                        configDirty = true
-                                    },
-                                    label = { Text(label, fontSize = 12.sp) },
-                                )
-                            }
-                        }
-
-                        // AWDL Channel picker
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = "AWDL Social Channel",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.fgMuted,
-                            )
-                            FlowRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                listOf(
-                                    44 to "Ch 44 (5 GHz · Fast · Europe/Global)",
-                                    6 to "Ch 6 (2.4 GHz · Best Wi-Fi coexist)",
-                                    149 to "Ch 149 (5 GHz · US/FCC only)",
-                                ).forEach { (ch, label) ->
-                                    FilterChip(
-                                        selected = channelInput == ch,
-                                        onClick = { channelInput = ch; configDirty = true },
-                                        label = { Text(label, fontSize = 12.sp) },
-                                    )
-                                }
-                            }
-                        }
-
-                        // Auto-start on boot
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Start on boot",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = palette.fgStrong,
-                                )
-                                Text(
-                                    text = "Restore receiving mode after reboot",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.fgMuted,
-                                )
-                            }
-                            Switch(
-                                checked = autoStartInput,
-                                onCheckedChange = { autoStartInput = it; configDirty = true },
-                            )
-                        }
-
-                        if (configDirty) {
-                            Button(
-                                onClick = {
-                                    scope.launch {
-                                        busy = true
-                                        applyState(
-                                            AirDropController.setConfig(
-                                                deviceName = nameInput,
-                                                downloadDir = dirInput,
-                                                channel = channelInput,
-                                                autoStart = autoStartInput,
-                                                context = context,
-                                            ),
-                                            syncInputs = false,
-                                        )
-                                        configDirty = false
-                                        feedback = "Configuration saved"
+                                        applyState(AirDropController.getStatus())
                                         busy = false
                                     }
                                 },
                                 enabled = !busy,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = palette.fgStrong,
+                                    containerColor = palette.blue,
                                     contentColor = palette.bg,
                                 ),
-                            ) {
-                                Text("Save Settings")
-                            }
+                            ) { Text("Accept") }
                         }
                     }
                 }
             }
 
-            // Quick Actions
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                OutlinedButton(
-                    onClick = onRequestAddTile,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, palette.border),
-                ) {
-                    Icon(Icons.Rounded.GridView, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Add QS Tile", fontSize = 13.sp)
+            // Who can share with you
+            QsCard(color = cardColor, padding = PaddingValues(vertical = 8.dp)) {
+                Column {
+                    Text(
+                        text = "Who can share with you",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.fgStrong,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                    )
+                    VisibilityRow(
+                        title = "Everyone",
+                        subtitle = "Files are saved automatically",
+                        selected = state.mode == ReceiveMode.AUTO,
+                        enabled = ready && !busy,
+                    ) { setMode(ReceiveMode.AUTO) }
+                    VisibilityRow(
+                        title = "Everyone, ask first",
+                        subtitle = "Accept or decline each transfer",
+                        selected = state.mode == ReceiveMode.ASK,
+                        enabled = ready && !busy,
+                    ) { setMode(ReceiveMode.ASK) }
+                    VisibilityRow(
+                        title = "No one",
+                        subtitle = "Receiving off, Wi-Fi works normally",
+                        selected = state.mode == ReceiveMode.OFF,
+                        enabled = ready && !busy,
+                    ) { setMode(ReceiveMode.OFF) }
                 }
+            }
 
-                OutlinedButton(
-                    onClick = {
+            // Nearby devices
+            QsCard(color = cardColor) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "Nearby devices",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.fgStrong,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (scanning) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = palette.blue,
+                            )
+                        } else {
+                            TextButton(
+                                onClick = {
+                                    scope.launch {
+                                        scanning = true
+                                        feedback = null
+                                        val (found, err) = AirDropController.browse(5)
+                                        scannedPeers = found
+                                        if (err != null && found.isEmpty()) feedback = err
+                                        applyState(AirDropController.getStatus())
+                                        scanning = false
+                                    }
+                                },
+                                enabled = ready && !busy,
+                                contentPadding = PaddingValues(horizontal = 10.dp),
+                            ) { Text("Search", color = palette.blue) }
+                        }
+                    }
+                    if (peers.isEmpty()) {
+                        Text(
+                            text = if (scanning) "Looking for Apple devices…"
+                            else "No devices found yet. Make sure AirDrop is open on the Mac or iPhone.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.fgMuted,
+                        )
+                    } else {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            peers.forEach { peer ->
+                                Column(
+                                    modifier = Modifier.width(76.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Avatar(peer.kind, highlighted = peer.discoveredViaAirDrop)
+                                    Text(
+                                        text = peer.displayTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.fgStrong,
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        text = "To send, share a file from any app and pick AirDrop.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.fgSubtle,
+                    )
+                }
+            }
+        }
+
+        if (showRename) {
+            RenameDialog(
+                current = state.deviceName,
+                onDismiss = { showRename = false },
+                onSave = { name ->
+                    showRename = false
+                    scope.launch {
+                        busy = true
+                        applyState(
+                            AirDropController.setConfig(
+                                deviceName = name,
+                                downloadDir = state.downloadDir,
+                                channel = state.channel,
+                                autoStart = state.autoStart,
+                                context = context,
+                            )
+                        )
+                        busy = false
+                    }
+                },
+            )
+        }
+
+        if (showSettings) {
+            ModalBottomSheet(
+                onDismissRequest = { showSettings = false },
+                containerColor = palette.surface,
+            ) {
+                SettingsSheet(
+                    state = state,
+                    busy = busy,
+                    onSave = { dir, channel, autoStart ->
                         scope.launch {
                             busy = true
-                            feedback = "Reloading AWDL driver in RAM…"
-                            applyState(AirDropController.loadDriver(force = true), syncInputs = false)
-                            feedback = if (state.driverLoaded) "AWDL driver reloaded in RAM" else state.lastError
+                            applyState(
+                                AirDropController.setConfig(
+                                    deviceName = state.deviceName,
+                                    downloadDir = dir,
+                                    channel = channel,
+                                    autoStart = autoStart,
+                                    context = context,
+                                )
+                            )
                             busy = false
                         }
                     },
-                    enabled = !busy && state.moduleInstalled,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, palette.border),
-                ) {
-                    Icon(Icons.Rounded.Memory, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Reload Driver", fontSize = 13.sp)
+                    onReloadDriver = {
+                        scope.launch {
+                            busy = true
+                            applyState(AirDropController.loadDriver(force = true))
+                            busy = false
+                        }
+                    },
+                    onRequestAddTile = onRequestAddTile,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroHint(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodyMedium,
+        color = LocalOrbPalette.current.fgMuted,
+        textAlign = TextAlign.Center,
+    )
+}
+
+/** Big circle with expanding rings while discoverable, like Quick Share's receive screen. */
+@Composable
+private fun ReceiveHero(active: Boolean, busy: Boolean) {
+    val palette = LocalOrbPalette.current
+    Box(modifier = Modifier.size(220.dp), contentAlignment = Alignment.Center) {
+        if (active) PulseRings(palette.blue)
+        Box(
+            modifier = Modifier
+                .size(112.dp)
+                .clip(CircleShape)
+                .background(if (active) palette.blue else palette.surfaceHover),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (busy) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(40.dp),
+                    strokeWidth = 3.dp,
+                    color = if (active) palette.bg else palette.fgMuted,
+                )
+            } else {
+                Icon(
+                    imageVector = if (active) Icons.Rounded.WifiTethering else Icons.Rounded.WifiTetheringOff,
+                    contentDescription = null,
+                    tint = if (active) palette.bg else palette.fgMuted,
+                    modifier = Modifier.size(48.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PulseRings(color: Color) {
+    val transition = rememberInfiniteTransition(label = "pulse")
+    val t by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing)),
+        label = "t",
+    )
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val maxR = size.minDimension / 2f
+        for (i in 0 until 3) {
+            val p = (t + i / 3f) % 1f
+            drawCircle(
+                color = color.copy(alpha = (1f - p) * 0.28f),
+                radius = maxR * (0.5f + 0.5f * p),
+            )
+        }
+    }
+}
+
+@Composable
+private fun QsCard(
+    color: Color,
+    padding: PaddingValues = PaddingValues(20.dp),
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(24.dp),
+        color = color,
+    ) {
+        Box(modifier = Modifier.padding(padding)) { content() }
+    }
+}
+
+@Composable
+private fun VisibilityRow(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val palette = LocalOrbPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = palette.fgStrong)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = palette.fgMuted)
+        }
+        RadioButton(
+            selected = selected,
+            onClick = null,
+            enabled = enabled,
+            colors = RadioButtonDefaults.colors(selectedColor = palette.blue),
+        )
+    }
+}
+
+@Composable
+private fun Avatar(
+    kind: DeviceKind,
+    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    highlighted: Boolean = false,
+) {
+    val palette = LocalOrbPalette.current
+    Box(
+        modifier = Modifier
+            .size(56.dp)
+            .clip(CircleShape)
+            .background(if (highlighted) palette.blue.copy(alpha = 0.18f) else palette.border),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon ?: when (kind) {
+                DeviceKind.PHONE -> Icons.Rounded.Smartphone
+                DeviceKind.LAPTOP -> Icons.Rounded.LaptopMac
+                DeviceKind.TABLET -> Icons.Rounded.TabletMac
+                DeviceKind.OTHER -> Icons.Rounded.Devices
+            },
+            contentDescription = null,
+            tint = if (highlighted) palette.blue else palette.fgMuted,
+            modifier = Modifier.size(26.dp),
+        )
+    }
+}
+
+@Composable
+private fun RenameDialog(current: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+    var text by remember { mutableStateOf(current) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Device name") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "This is the name Macs and iPhones see.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(text.trim()) },
+                enabled = text.isNotBlank() && text.trim() != current,
+            ) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SettingsSheet(
+    state: AirDropState,
+    busy: Boolean,
+    onSave: (dir: String, channel: Int, autoStart: Boolean) -> Unit,
+    onReloadDriver: () -> Unit,
+    onRequestAddTile: () -> Unit,
+) {
+    val palette = LocalOrbPalette.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var dir by remember { mutableStateOf(state.downloadDir) }
+    var channel by remember { mutableIntStateOf(state.channel) }
+    var autoStart by remember { mutableStateOf(state.autoStart) }
+    var showLogs by remember { mutableStateOf(false) }
+    var logsText by remember { mutableStateOf("") }
+    val hasOverlay = remember { Settings.canDrawOverlays(context) }
+    val dirty = dir != state.downloadDir || channel != state.channel || autoStart != state.autoStart
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp)
+            .padding(bottom = 24.dp)
+            .navigationBarsPadding(),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        Text("Settings", style = MaterialTheme.typography.headlineSmall, color = palette.fgStrong)
+
+        SettingGroup("Save files to") {
+            val normalized = dir.replace(Regex("^/storage/emulated/0"), "/sdcard").trimEnd('/')
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(
+                    "/sdcard/Download/AirDrop" to "Downloads/AirDrop",
+                    "/sdcard/Download" to "Downloads",
+                ).forEach { (path, label) ->
+                    FilterChip(
+                        selected = normalized == path,
+                        onClick = { dir = path },
+                        label = { Text(label) },
+                    )
                 }
             }
-
-            // Dynamic Island overlay permission row
-            val hasOverlay = remember { mutableStateOf(Settings.canDrawOverlays(context)) }
-            OrbCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Dynamic Island Overlay",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.fgStrong,
-                        )
-                        Text(
-                            text = if (hasOverlay.value) "Overlay pill enabled ✓"
-                                   else "Tap to grant 'Display over other apps'",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (hasOverlay.value) palette.green else palette.amber,
-                        )
-                    }
-                    if (!hasOverlay.value) {
-                        TextButton(onClick = {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(
-                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                        Uri.parse("package:${context.packageName}"),
-                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                )
-                            }
-                        }) {
-                            Text("Grant", color = palette.blue)
-                        }
-                    }
-                }
+            if (normalized != "/sdcard/Download/AirDrop" && normalized != "/sdcard/Download") {
+                Text(formatFriendlyStoragePath(dir), style = MaterialTheme.typography.bodySmall, color = palette.fgMuted)
             }
         }
 
-        if (showLogsSheet) {
-            ModalBottomSheet(
-                onDismissRequest = { showLogsSheet = false },
-                containerColor = palette.surface,
+        SettingGroup("Wi-Fi channel") {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Column(
+                listOf(149 to "149 · 5 GHz", 44 to "44 · 5 GHz", 6 to "6 · 2.4 GHz").forEach { (ch, label) ->
+                    FilterChip(selected = channel == ch, onClick = { channel = ch }, label = { Text(label) })
+                }
+            }
+            Text(
+                "Apple devices use 149 in most countries.",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.fgMuted,
+            )
+        }
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Turn on at startup", style = MaterialTheme.typography.bodyLarge, color = palette.fgStrong)
+                Text(
+                    "Restore who can share with you after a reboot",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.fgMuted,
+                )
+            }
+            Switch(
+                checked = autoStart,
+                onCheckedChange = { autoStart = it },
+                colors = SwitchDefaults.colors(checkedTrackColor = palette.blue),
+            )
+        }
+
+        if (dirty) {
+            Button(
+                onClick = { onSave(dir, channel, autoStart) },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = palette.blue, contentColor = palette.bg),
+            ) { Text("Save") }
+        }
+
+        HorizontalDivider(color = palette.border)
+
+        SettingAction("Add Quick Settings tile", Icons.Rounded.GridView, onClick = onRequestAddTile)
+        if (!hasOverlay) {
+            SettingAction("Allow transfer pill over other apps", Icons.Rounded.Layers) {
+                runCatching {
+                    context.startActivity(
+                        Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:${context.packageName}"),
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }
+            }
+        }
+        SettingAction("Reload AWDL driver", Icons.Rounded.Memory, enabled = !busy && state.moduleInstalled, onClick = onReloadDriver)
+        SettingAction("Diagnostics", Icons.Rounded.Terminal) {
+            showLogs = !showLogs
+            if (showLogs) scope.launch {
+                logsText = "Loading…"
+                logsText = AirDropController.readLogs()
+            }
+        }
+
+        if (showLogs) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    "${state.deviceName} · ch ${state.channel} (${state.freq} MHz) · ${if (state.driverLoaded) "AWDL kernel" else "stock kernel"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.fgMuted,
+                )
+                if (state.awdlStatus.isNotBlank()) {
+                    Text(state.awdlStatus, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = palette.fgMuted)
+                }
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 18.dp, vertical = 8.dp)
-                        .navigationBarsPadding(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .heightIn(min = 160.dp, max = 340.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.bg)
+                        .verticalScroll(rememberScrollState())
+                        .padding(12.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        SectionHeader("DAEMON & RADIO LOGS")
-                        TextButton(
-                            onClick = {
-                                scope.launch { logsText = AirDropController.readLogs() }
-                            }
-                        ) {
-                            Text("Refresh")
-                        }
-                    }
-                    if (state.awdlStatus.isNotBlank()) {
-                        Text(
-                            text = state.awdlStatus,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            color = palette.green,
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 180.dp, max = 380.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(palette.bg)
-                            .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-                            .verticalScroll(rememberScrollState())
-                            .padding(12.dp),
-                    ) {
-                        Text(
-                            text = logsText,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            lineHeight = 15.sp,
-                            color = palette.fgMuted,
-                        )
-                    }
-                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = logsText,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = palette.fgMuted,
+                    )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SettingGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(title, style = MaterialTheme.typography.bodyLarge, color = LocalOrbPalette.current.fgStrong)
+        content()
+    }
+}
+
+@Composable
+private fun SettingAction(
+    title: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val palette = LocalOrbPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Icon(icon, contentDescription = null, tint = palette.fgMuted, modifier = Modifier.size(22.dp))
+        Text(
+            title,
+            style = MaterialTheme.typography.bodyLarge,
+            color = if (enabled) palette.fgStrong else palette.fgSubtle,
+        )
     }
 }
 
@@ -917,87 +895,5 @@ private fun formatFriendlyStoragePath(realPath: String): String {
         rel == "Download" -> "Downloads"
         rel.startsWith("Download/") -> "Downloads/${rel.removePrefix("Download/")}"
         else -> "Internal storage/$rel"
-    }
-}
-
-private fun formatInternalStoragePath(realPath: String): String {
-    val normalized = realPath.trim().trimEnd('/')
-    val rel = when {
-        normalized == "/sdcard" || normalized == "/storage/emulated/0" -> ""
-        normalized.startsWith("/sdcard/") -> normalized.removePrefix("/sdcard/")
-        normalized.startsWith("/storage/emulated/0/") -> normalized.removePrefix("/storage/emulated/0/")
-        else -> return normalized
-    }
-    return if (rel.isEmpty()) "Internal storage" else "Internal storage/$rel"
-}
-
-private fun resolveRealStoragePath(displayOrRealPath: String): String {
-    val trimmed = displayOrRealPath.trim().trimEnd('/')
-    return when {
-        trimmed.isEmpty() -> "/sdcard/Download/AirDrop"
-        trimmed.startsWith("/") -> trimmed
-        trimmed.equals("Internal storage", ignoreCase = true) -> "/sdcard"
-        trimmed.startsWith("Internal storage/", ignoreCase = true) ->
-            "/sdcard/${trimmed.substring("Internal storage/".length)}"
-        trimmed.equals("Downloads", ignoreCase = true) -> "/sdcard/Download"
-        trimmed.startsWith("Downloads/", ignoreCase = true) ->
-            "/sdcard/Download/${trimmed.substring("Downloads/".length)}"
-        else -> "/sdcard/$trimmed"
-    }
-}
-
-@Composable
-private fun SectionHeader(text: String) {
-    val palette = LocalOrbPalette.current
-    Text(
-        text = text,
-        style = MaterialTheme.typography.labelSmall,
-        color = palette.fgSubtle,
-    )
-}
-
-@Composable
-private fun OrbCard(
-    borderColor: Color? = null,
-    padding: androidx.compose.ui.unit.Dp = 16.dp,
-    content: @Composable () -> Unit,
-) {
-    val palette = LocalOrbPalette.current
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = palette.surface,
-        border = BorderStroke(1.dp, borderColor ?: palette.border),
-    ) {
-        Box(modifier = Modifier.padding(padding)) {
-            content()
-        }
-    }
-}
-
-@Composable
-private fun StatusChip(text: String, dotColor: Color) {
-    val palette = LocalOrbPalette.current
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(palette.surfaceHover)
-            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
-            .padding(horizontal = 8.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(6.dp)
-                .clip(CircleShape)
-                .background(dotColor),
-        )
-        Text(
-            text = text,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 11.sp,
-            color = palette.fgMuted,
-        )
     }
 }

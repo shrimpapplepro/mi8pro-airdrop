@@ -151,6 +151,9 @@ class AirDropIslandOverlay(private val context: Context) {
      */
     private var cutoutCenterY: Float = -1f
     private var cutoutDiameter: Float = -1f
+    /** Wide notch (Mi 8): the pill can't wrap a punch-hole, so it sits below the notch instead. */
+    private var belowNotch = false
+    private var windowY = 0
 
     private fun queryCutout() {
         if (cutoutCenterY >= 0f) return
@@ -158,7 +161,15 @@ class AirDropIslandOverlay(private val context: Context) {
             wm.currentWindowMetrics.windowInsets
         } else null
         val rect = insets?.displayCutout?.boundingRectTop
-        if (rect != null && !rect.isEmpty) {
+        if (rect != null && !rect.isEmpty && rect.width() > dpToPx(48f)) {
+            // Notch, not a punch-hole: drop the whole overlay below the notch / status bar.
+            val statusBar = insets?.getInsets(android.view.WindowInsets.Type.statusBars())?.top ?: 0
+            belowNotch = true
+            windowY = maxOf(rect.bottom, statusBar) + dpToPx(6f).toInt()
+            cutoutCenterY = dpToPx(PILL_H_DP / 2f)
+            cutoutDiameter = dpToPx(16f)
+            Log.d(TAG, "Notch $rect: overlay at y=$windowY")
+        } else if (rect != null && !rect.isEmpty) {
             // boundingRectTop spans from y=0 to the bottom of the cutout; use rect.width()
             // clamped to a tight physical lens size (~20 dp) and anchor to rect.bottom.
             val lensDiam = rect.width().toFloat().coerceIn(dpToPx(14f), dpToPx(20f))
@@ -181,6 +192,8 @@ class AirDropIslandOverlay(private val context: Context) {
     private var spinAngle = 0f
     private var spinAnimator: ValueAnimator? = null
     private var dismissRunnable: Runnable? = null
+    /** Notch mode: 0..1 pop-in/out scale+alpha, animated in the drawing (window never resizes per frame). */
+    private var appearAnimator: ValueAnimator? = null
 
     // ── Public API ────────────────────────────────────────────────────────────
 
@@ -193,6 +206,25 @@ class AirDropIslandOverlay(private val context: Context) {
             if (data.stage == Stage.HIDDEN) { hide(); return@post }
 
             val targetExpand = if (data.stage == Stage.ASK) 1f else 0f
+            queryCutout()
+            if (belowNotch) {
+                val v = view
+                val stageChanged = v == null || v.data.stage != data.stage
+                if (v == null) { attachView(data); view!!.appear = 0f } else v.data = data
+                expandFraction = targetExpand
+                view!!.expandFraction = targetExpand
+                if (stageChanged) {
+                    view!!.requestLayout()
+                    animateAppear(from = if (v == null) 0f else 0.85f, to = 1f)
+                }
+                view!!.invalidate()
+                when (data.stage) {
+                    Stage.TRANSFER -> if (data.progress < 0) startSpinning() else stopSpinning()
+                    Stage.DONE     -> { stopSpinning(); scheduleDismiss(2500) }
+                    else           -> { stopSpinning(); cancelDismiss() }
+                }
+                return@post
+            }
             if (view == null) {
                 attachView(data)
                 animateExpand(from = if (data.stage == Stage.ASK) 0f else 1f, to = targetExpand)
@@ -213,9 +245,32 @@ class AirDropIslandOverlay(private val context: Context) {
     fun hide() {
         handler.post {
             cancelDismiss()
-            stopSpinning()
-            detachView()
+            val v = view
+            if (belowNotch && v != null && v.appear > 0.05f) {
+                animateAppear(from = v.appear, to = 0f) { stopSpinning(); detachView() }
+            } else {
+                stopSpinning()
+                detachView()
+            }
         }
+    }
+
+    private fun animateAppear(from: Float, to: Float, onEnd: (() -> Unit)? = null) {
+        appearAnimator?.cancel()
+        appearAnimator = ValueAnimator.ofFloat(from, to).apply {
+            duration = if (to > from) 420 else 220
+            interpolator = if (to > from) OvershootInterpolator(1.3f) else android.view.animation.AccelerateInterpolator()
+            addUpdateListener { a ->
+                view?.appear = a.animatedValue as Float
+                view?.invalidate()
+            }
+            if (onEnd != null) addListener(object : android.animation.AnimatorListenerAdapter() {
+                private var cancelled = false
+                override fun onAnimationCancel(animation: android.animation.Animator) { cancelled = true }
+                override fun onAnimationEnd(animation: android.animation.Animator) { if (!cancelled) onEnd() }
+            })
+        }
+        appearAnimator!!.start()
     }
 
     fun hasOverlayPermission(): Boolean = Settings.canDrawOverlays(context)
@@ -234,7 +289,7 @@ class AirDropIslandOverlay(private val context: Context) {
         // overlay window starts at the very top of the physical screen (behind the status bar).
         // The view draws at the cutout's physical pixel position — no guessing needed.
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,  // view sizes itself; gravity centres it
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -244,7 +299,7 @@ class AirDropIslandOverlay(private val context: Context) {
             android.graphics.PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = 0  // anchor at top of physical screen
+            y = windowY  // top of the screen, or just below a wide notch
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -254,6 +309,7 @@ class AirDropIslandOverlay(private val context: Context) {
         // The view draws ring centred at (width/2, cutoutCenterY) in screen coords
         v.cutoutCenterYPx  = cutoutCenterY
         v.cutoutDiameterPx = cutoutDiameter
+        v.belowNotch       = belowNotch
 
         wm.addView(v, params)
         view = v
@@ -321,7 +377,12 @@ class AirDropIslandOverlay(private val context: Context) {
         // Collapse immediately into compact transfer pill (progress = -1 = indeterminate)
         val transferData = v.data.copy(stage = Stage.TRANSFER, expanded = false, detail = "Receiving…", progress = -1)
         v.data = transferData
-        animateExpand(from = expandFraction, to = 0f)
+        if (belowNotch) {
+            expandFraction = 0f; v.expandFraction = 0f; v.requestLayout()
+            animateAppear(from = 0.85f, to = 1f)
+        } else {
+            animateExpand(from = expandFraction, to = 0f)
+        }
         startSpinning()
         context.sendBroadcast(
             android.content.Intent(AirDropBroadcastReceiver.ACTION_ACCEPT_REQUEST)
@@ -351,6 +412,8 @@ class AirDropIslandOverlay(private val context: Context) {
         /** Physical camera punch-hole centre Y and diameter in screen pixels */
         var cutoutCenterYPx: Float  = dpToPx(20f)
         var cutoutDiameterPx: Float = dpToPx(16f)
+        var belowNotch: Boolean = false
+        var appear: Float = 1f
 
         // Touch hit-areas
         private val declineRect = RectF()
@@ -359,11 +422,20 @@ class AirDropIslandOverlay(private val context: Context) {
         // Cached pill dimensions
         private val compactH   get() = (cutoutCenterYPx * 2f).coerceAtLeast(dpToPx(PILL_H_DP))
         private val compactW   get() = dpToPx(PILL_COMPACT_W_DP)
-        private val expandedAskH    get() = dpToPx(PILL_EXPANDED_ASK_H_DP)
+        private val expandedAskH    get() = if (belowNotch) dpToPx(70f) else dpToPx(PILL_EXPANDED_ASK_H_DP)
         private val expandedTransferH get() = dpToPx(PILL_EXPANDED_TRANSFER_H_DP)
         private val expandedMaxW get() = (resources.displayMetrics.widthPixels * 0.90f)
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            if (belowNotch) {
+                if (data.stage == Stage.ASK) {
+                    setMeasuredDimension(expandedMaxW.roundToInt(), expandedAskH.roundToInt())
+                } else {
+                    val w = dpToPx(316f).coerceAtMost(resources.displayMetrics.widthPixels.toFloat())
+                    setMeasuredDimension(w.roundToInt(), compactH.roundToInt())
+                }
+                return
+            }
             val expH = if (data.stage == Stage.ASK) expandedAskH else expandedTransferH
             val w = if (expandFraction > 0.1f)
                 lerp(compactW, expandedMaxW, expandFraction).roundToInt()
@@ -376,6 +448,17 @@ class AirDropIslandOverlay(private val context: Context) {
         override fun onDraw(canvas: Canvas) {
             val w = width.toFloat()
             val h = height.toFloat()
+
+            if (belowNotch) {
+                val a = appear.coerceIn(0f, 1f)
+                if (a <= 0f) return
+                val scale = 0.6f + 0.4f * appear   // overshoot lets it bounce slightly past 1
+                val saved = canvas.saveLayerAlpha(0f, 0f, w, h, (a * 255).toInt())
+                canvas.scale(scale, scale, w / 2f, h / 2f)
+                if (data.stage == Stage.ASK) drawExpandedAsk(canvas, w, h) else drawCompactIos(canvas, w, h)
+                canvas.restoreToCount(saved)
+                return
+            }
 
             if (expandFraction < 0.1f) {
                 drawCompact(canvas, w, h)
@@ -394,6 +477,7 @@ class AirDropIslandOverlay(private val context: Context) {
         // ── Compact drawing ────────────────────────────────────────────────────
 
         private fun drawCompact(canvas: Canvas, w: Float, h: Float) {
+            if (belowNotch) { drawCompactIos(canvas, w, h); return }
             // The camera ring sits at the exact physical cutout centre
             val camCY = cutoutCenterYPx.coerceIn(dpToPx(10f), h - dpToPx(10f))
             val camCX = w / 2f
@@ -487,6 +571,63 @@ class AirDropIslandOverlay(private val context: Context) {
             }
         }
 
+        /**
+         * iOS AirDrop live-activity look for phones without a punch-hole: a black capsule,
+         * AirDrop glyph on the leading edge, a small progress ring on the trailing edge.
+         */
+        private fun drawCompactIos(canvas: Canvas, w: Float, h: Float) {
+            val capH = dpToPx(36f)
+            val capW = dpToPx(if (data.expanded) 300f else 220f).coerceAtMost(w - dpToPx(16f))
+            val cx = w / 2f
+            val cy = h / 2f
+            val left = cx - capW / 2f
+            val right = cx + capW / 2f
+            val top = cy - capH / 2f
+            val r = capH / 2f
+            bgPaint.color = colBlack
+            canvas.drawRoundRect(left, top, right, top + capH, r, r, bgPaint)
+
+            // Leading: AirDrop glyph
+            val iconCX = left + r + dpToPx(2f)
+            drawAirDropIcon(canvas, iconCX, cy, dpToPx(11f))
+
+            // Trailing: progress ring (blue), full green ring + check when done
+            val ringR = dpToPx(9.5f)
+            val ringCX = right - r - dpToPx(2f)
+            val oval = RectF(ringCX - ringR, cy - ringR, ringCX + ringR, cy + ringR)
+            ringBgPaint.strokeWidth = dpToPx(3f)
+            ringFgPaint.strokeWidth = dpToPx(3f)
+            ringFgPaint.strokeCap = Paint.Cap.ROUND
+            canvas.drawArc(oval, 0f, 360f, false, ringBgPaint)
+            when {
+                data.stage == Stage.DONE -> {
+                    ringFgPaint.color = colGrn
+                    canvas.drawArc(oval, -90f, 360f, false, ringFgPaint)
+                    val c = dpToPx(4f)
+                    btnIconPaint.color = colGrn
+                    canvas.drawLine(ringCX - c, cy, ringCX - c * 0.25f, cy + c * 0.75f, btnIconPaint)
+                    canvas.drawLine(ringCX - c * 0.25f, cy + c * 0.75f, ringCX + c, cy - c * 0.7f, btnIconPaint)
+                }
+                data.progress in 0..100 -> {
+                    ringFgPaint.color = colBlu
+                    canvas.drawArc(oval, -90f, 360f * (data.progress / 100f).coerceIn(0.02f, 1f), false, ringFgPaint)
+                }
+                else -> {
+                    ringFgPaint.color = colBlu
+                    canvas.drawArc(oval, spinAngle, 90f, false, ringFgPaint)
+                }
+            }
+
+            // Tapped open: show who / what in the middle (iOS shows nothing there in compact)
+            if (data.expanded) {
+                val line = listOf(data.sender, data.fileName, data.detail)
+                    .filter { it.isNotBlank() }.joinToString(" · ")
+                detailPaint.textSize = spToPx(12f)
+                val maxW = (ringCX - ringR - dpToPx(10f)) - (iconCX + dpToPx(16f))
+                canvas.drawText(ellipsize(line, detailPaint, maxW), cx, cy + spToPx(12f) * 0.35f, detailPaint)
+            }
+        }
+
         // ── Expanded ASK drawing (Fix #3) ─────────────────────────────────────
 
         private fun drawExpanded(canvas: Canvas, w: Float, h: Float) {
@@ -511,7 +652,8 @@ class AirDropIslandOverlay(private val context: Context) {
             val badgeR = dpToPx(19f)   // 38 dp diameter circle
 
             // Camera cutout area: generous top padding so card content starts below the lens
-            val contentTop = cutoutCenterYPx + (cutoutDiameterPx / 2f) + dpToPx(14f)
+            val contentTop = if (belowNotch) (h - badgeR * 2f) / 2f
+                else cutoutCenterYPx + (cutoutDiameterPx / 2f) + dpToPx(14f)
 
             // ── Left: 38 dp blue-tinted badge with AirDrop icon ────────────
             val badgeCX = pad + badgeR
