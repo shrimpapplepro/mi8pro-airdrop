@@ -6,12 +6,12 @@ plugins {
 
 android {
     namespace = "com.th0rgal.razrairdrop"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.th0rgal.razrairdrop"
         minSdk = 31
-        targetSdk = 35
+        targetSdk = 36
         versionCode = 1
         versionName = "1.0.0"
 

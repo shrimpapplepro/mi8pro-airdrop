@@ -198,6 +198,12 @@ class AirDropIslandOverlay(private val context: Context) {
     // ── Public API ────────────────────────────────────────────────────────────
 
     fun show(data: IslandData) {
+        if (AirDropLiveUpdate.supported) {
+            if (!pillAlongsideLiveUpdate()) { AirDropLiveUpdate.show(context, data); return }
+            // Chip can't fit next to this notch: Live Update for shade/lock screen + our pill on top.
+            // The pill's Accept card is the prompt, so don't also post a heads-up for ASK.
+            if (data.stage == Stage.ASK) AirDropLiveUpdate.remember(data) else AirDropLiveUpdate.show(context, data)
+        }
         handler.post {
             if (!hasOverlayPermission()) {
                 Log.w(TAG, "SYSTEM_ALERT_WINDOW not granted; skipping overlay")
@@ -243,6 +249,10 @@ class AirDropIslandOverlay(private val context: Context) {
     }
 
     fun hide() {
+        if (AirDropLiveUpdate.supported) {
+            AirDropLiveUpdate.hide(context)
+            if (!pillAlongsideLiveUpdate()) return
+        }
         handler.post {
             cancelDismiss()
             val v = view
@@ -273,7 +283,18 @@ class AirDropIslandOverlay(private val context: Context) {
         appearAnimator!!.start()
     }
 
-    fun hasOverlayPermission(): Boolean = Settings.canDrawOverlays(context)
+    /**
+     * SystemUI draws the Live Update chip left of the cutout; with a wide notch (Mi 8) only the
+     * clock fits there and the chip is dropped, so keep our pill as the visible top indicator.
+     */
+    private fun pillAlongsideLiveUpdate(): Boolean {
+        if (!Settings.canDrawOverlays(context)) return false
+        queryCutout()
+        return belowNotch
+    }
+
+    /** True when progress can be shown: Live Updates (Android 16+) or the overlay permission. */
+    fun hasOverlayPermission(): Boolean = AirDropLiveUpdate.supported || Settings.canDrawOverlays(context)
 
     // ── Private helpers ───────────────────────────────────────────────────────
 

@@ -147,7 +147,10 @@ class AirDropTransferService : Service() {
             runCatching { stagingDir?.deleteRecursively() }
             runCatching { AirDropController.releaseRadio() }
 
-            // Update Dynamic Island to done/failed
+            // Keep the Live Update visible after the service stops so "Sent" can show
+            if (AirDropLiveUpdate.supported) stopForeground(STOP_FOREGROUND_DETACH)
+
+            // Update Dynamic Island / Live Update to done/failed
             if (island.hasOverlayPermission()) {
                 if (result.ok) {
                     island.show(
@@ -163,7 +166,7 @@ class AirDropTransferService : Service() {
                 }
             }
 
-            updateNotificationDone(displayName, result)
+            if (!AirDropLiveUpdate.supported || !result.ok) updateNotificationDone(displayName, result)
             stopSelf(startId)
         }
 
@@ -192,6 +195,20 @@ class AirDropTransferService : Service() {
     }
 
     private fun startFg(contentText: String) {
+        if (AirDropLiveUpdate.supported) {
+            // The Live Update itself is the foreground notification (one notification, not two).
+            val live = AirDropLiveUpdate.build(
+                this,
+                AirDropIslandOverlay.IslandData(
+                    stage = AirDropIslandOverlay.Stage.TRANSFER,
+                    detail = contentText,
+                    progress = -1,
+                ),
+                sending = true,
+            )
+            startForeground(AirDropLiveUpdate.NOTIF_ID, live, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            return
+        }
         val notif = buildProgressNotif(contentText, ongoing = true)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)

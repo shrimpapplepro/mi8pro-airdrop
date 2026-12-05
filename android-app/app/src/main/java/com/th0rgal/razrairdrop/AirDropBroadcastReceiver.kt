@@ -173,6 +173,7 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
                 Log.i(TAG, "User tapped Accept on incoming AirDrop notification")
                 val pending = goAsync()
                 NotificationManagerCompat.from(appCtx).cancel(NOTIF_ID)
+                if (AirDropLiveUpdate.supported) AirDropLiveUpdate.accepted(appCtx)
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
                         val ok = AirDropController.acceptIncoming(appCtx)
@@ -186,6 +187,7 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
                 Log.i(TAG, "User tapped Decline on incoming AirDrop notification")
                 val pending = goAsync()
                 NotificationManagerCompat.from(appCtx).cancel(NOTIF_ID)
+                if (AirDropLiveUpdate.supported) AirDropLiveUpdate.hide(appCtx)
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
                         val ok = AirDropController.declineIncoming(appCtx)
