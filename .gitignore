@@ -1,0 +1,8 @@
+magisk-module/bin/owly
+*.zip
+*.img
+*.apk
+Image
+work/
+.DS_Store
+._*

@@ -1,0 +1,1022 @@
+diff --git a/drivers/staging/qca-wifi-host-cmn/target_if/p2p/src/target_if_p2p.c b/drivers/staging/qca-wifi-host-cmn/target_if/p2p/src/target_if_p2p.c
+index e8281f0cb..fc6bc7798 100644
+--- a/drivers/staging/qca-wifi-host-cmn/target_if/p2p/src/target_if_p2p.c
++++ b/drivers/staging/qca-wifi-host-cmn/target_if/p2p/src/target_if_p2p.c
+@@ -383,6 +383,7 @@ static int target_p2p_mac_rx_filter_event_handler(ol_scn_t scn, uint8_t *data,
+ 		target_if_err("failed to extract wmi p2p noa event");
+ 		return -EINVAL;
+ 	}
++	pr_info("AWDLP: rxfilter-evt vdev=%u status=%u\n", event_info.vdev_id, event_info.status);
+ 	target_if_debug("vdev_id %d status %d", event_info.vdev_id,
+ 			event_info.status);
+ 	p2p_rx_ops = target_if_psoc_get_p2p_rx_ops(psoc);
+diff --git a/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_awdlp.h b/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_awdlp.h
+new file mode 100755
+index 000000000..856e314bd
+--- /dev/null
++++ b/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_awdlp.h
+@@ -0,0 +1,363 @@
++/*
++ * wlan_hdd_awdlp.h - Gate 0(b) probe: bring up a NAN Data Interface (NDI)
++ * on an AWDL channel next to the connected STA. Included at the end of
++ * wlan_hdd_nan_datapath.c (uses its static hdd_close_ndi()).
++ *
++ *   awdlp_ndi        (write) "<chan>" 6|44|149 = open+start awdlndi0,
++ *                            "0" = close it
++ *   awdlp_ndi_bssid  (bool)  1 = start the NDI BSS with the AWDL BSSID
++ *                            00:25:00:ff:94:73 instead of its own MAC
++ */
++
++#include <linux/rtnetlink.h>
++
++static const char awdlp_ndi_name[] = "awdlmon0";
++
++static int awdlp_ndi_set(const char *val, const struct kernel_param *kp)
++{
++	struct hdd_context *hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
++	struct hdd_adapter *adapter;
++	char name[IFNAMSIZ];
++	unsigned int chan;
++	int ret;
++
++	(void)kp;
++	if (kstrtouint(val, 10, &chan))
++		return -EINVAL;
++	if (!hdd_ctx)
++		return -ENODEV;
++	strlcpy(name, awdlp_ndi_name, sizeof(name));
++
++	adapter = hdd_get_adapter_by_iface_name(hdd_ctx, name);
++	if (!chan) {
++		if (!adapter)
++			return 0;
++		rtnl_lock();
++		ret = hdd_close_ndi(adapter);
++		rtnl_unlock();
++		pr_info("AWDLP: ndi closed ret=%d\n", ret);
++		return ret;
++	}
++	if (adapter)
++		return -EEXIST;
++	if (chan != 6 && chan != 44 && chan != 149)
++		return -EINVAL;
++
++	hdd_ctx->config->nan_datapath_ndi_channel = chan;
++	rtnl_lock();
++	ret = hdd_ndi_open(name);
++	pr_info("AWDLP: hdd_ndi_open(%s) = %d\n", name, ret);
++	if (!ret) {
++		ret = hdd_ndi_start(name, 1);
++		pr_info("AWDLP: hdd_ndi_start(%s, chan=%u, awdl_bssid=%d) = %d\n",
++			name, chan, awdlp_use_awdl_bssid, ret);
++	}
++	rtnl_unlock();
++	adapter = hdd_get_adapter_by_iface_name(hdd_ctx, name);
++	if (adapter)
++		pr_info("AWDLP: ndi vdev=%u mac=%pM\n", adapter->session_id,
++			adapter->mac_addr.bytes);
++	return ret;
++}
++
++static int awdlp_ndi_get(char *buffer, const struct kernel_param *kp)
++{
++	struct hdd_context *hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
++	struct hdd_adapter *adapter;
++	char name[IFNAMSIZ];
++
++	(void)kp;
++	if (!hdd_ctx)
++		return scnprintf(buffer, PAGE_SIZE, "no hdd\n");
++	strlcpy(name, awdlp_ndi_name, sizeof(name));
++	adapter = hdd_get_adapter_by_iface_name(hdd_ctx, name);
++	if (!adapter)
++		return scnprintf(buffer, PAGE_SIZE, "none\n");
++	return scnprintf(buffer, PAGE_SIZE,
++			 "%s vdev=%u mac=%pM conn_state=%d\n", name,
++			 adapter->session_id, adapter->mac_addr.bytes,
++			 WLAN_HDD_GET_STATION_CTX_PTR(adapter)->conn_info.connState);
++}
++
++static const struct kernel_param_ops awdlp_ndi_ops = {
++	.set = awdlp_ndi_set, .get = awdlp_ndi_get,
++};
++module_param_cb(awdlp_ndi, &awdlp_ndi_ops, NULL, 0600);
++module_param_named(awdlp_ndi_bssid, awdlp_use_awdl_bssid, bool, 0600);
++
++/* ---- AWDL bridge on awdlndi0 (driver in global monitor mode) ----
++ * RX: monitor-mode frames reach the NDI self peer; deliver them as radiotap.
++ * TX: radiotap+802.11 frames written by owly go out via firmware mgmt TX.
++ */
++#include <linux/if_arp.h>
++#include <asm/unaligned.h>
++#include "wlan_hdd_rx_monitor.h"
++int awdlp_wma_tx_frame(uint8_t vdev_id, const uint8_t *frame, uint32_t len);
++atomic_t *awdlp_submitted_ptr(void);
++atomic_t *awdlp_completed_ptr(void);
++
++static struct hdd_adapter *awdl_adapter;
++static struct net_device_ops awdl_netdev_ops;
++static struct sk_buff_head awdl_txq;
++static struct work_struct awdl_tx_work;
++static bool awdl_txq_init;
++static atomic_t awdl_tx_sent = ATOMIC_INIT(0);
++static atomic_t awdl_tx_drop = ATOMIC_INIT(0);
++static atomic_t awdl_tx_fail = ATOMIC_INIT(0);
++
++static void awdl_tx_worker(struct work_struct *w)
++{
++	struct sk_buff *skb;
++
++	(void)w;
++	while ((skb = skb_dequeue(&awdl_txq))) {
++		struct hdd_adapter *a = READ_ONCE(awdl_adapter);
++		uint16_t rtlen;
++
++		if (!a || skb->len < 8 || skb->data[0] != 0)
++			goto drop;
++		rtlen = get_unaligned_le16(skb->data + 2);
++		if (rtlen >= skb->len || skb->len - rtlen < 24)
++			goto drop;
++		if (awdlp_wma_tx_frame(a->session_id, skb->data + rtlen,
++				       skb->len - rtlen))
++			atomic_inc(&awdl_tx_fail);
++		else
++			atomic_inc(&awdl_tx_sent);
++		consume_skb(skb);
++		continue;
++drop:
++		atomic_inc(&awdl_tx_drop);
++		dev_kfree_skb_any(skb);
++	}
++}
++
++static netdev_tx_t awdl_xmit(struct sk_buff *skb, struct net_device *dev)
++{
++	(void)dev;
++	if (skb_queue_len(&awdl_txq) > 512) {
++		atomic_inc(&awdl_tx_drop);
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++	skb_queue_tail(&awdl_txq, skb);
++	schedule_work(&awdl_tx_work);
++	return NETDEV_TX_OK;
++}
++
++static int awdlp_bridge_set(const char *val, const struct kernel_param *kp)
++{
++	struct hdd_context *hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
++	void *soc = cds_get_context(QDF_MODULE_ID_SOC);
++	void *pdev = cds_get_context(QDF_MODULE_ID_TXRX);
++	struct hdd_adapter *adapter;
++	struct ol_txrx_ops ops;
++	char name[IFNAMSIZ];
++
++	(void)kp;
++	(void)val;
++	if (!hdd_ctx || !soc || !pdev)
++		return -ENODEV;
++	strlcpy(name, awdlp_ndi_name, sizeof(name));
++	adapter = hdd_get_adapter_by_iface_name(hdd_ctx, name);
++	if (!adapter)
++		return -ENOENT;
++	if (!awdl_txq_init) {
++		skb_queue_head_init(&awdl_txq);
++		INIT_WORK(&awdl_tx_work, awdl_tx_worker);
++		awdl_txq_init = true;
++	}
++	qdf_mem_zero(&ops, sizeof(ops));
++	ops.rx.rx = hdd_mon_rx_packet_cbk;
++	hdd_monitor_set_rx_monitor_cb(&ops, hdd_rx_monitor_callback);
++	cdp_vdev_register(soc, (struct cdp_vdev *)cdp_get_vdev_from_vdev_id(soc,
++			  (struct cdp_pdev *)pdev, adapter->session_id),
++			  adapter, &ops);
++
++	rtnl_lock();
++	if (adapter->dev->netdev_ops != &awdl_netdev_ops) {
++		awdl_netdev_ops = *adapter->dev->netdev_ops;
++		awdl_netdev_ops.ndo_start_xmit = awdl_xmit;
++		adapter->dev->netdev_ops = &awdl_netdev_ops;
++	}
++	adapter->dev->type = ARPHRD_IEEE80211_RADIOTAP;
++	rtnl_unlock();
++	WRITE_ONCE(awdl_adapter, adapter);
++	pr_info("AWDLP: bridge on %s vdev=%u mac=%pM\n", name,
++		adapter->session_id, adapter->mac_addr.bytes);
++	return 0;
++}
++
++static int awdlp_bridge_get(char *buffer, const struct kernel_param *kp)
++{
++	(void)kp;
++	return scnprintf(buffer, PAGE_SIZE, "on=%d sent=%d fail=%d drop=%d q=%u\n",
++			 READ_ONCE(awdl_adapter) != NULL,
++			 atomic_read(&awdl_tx_sent), atomic_read(&awdl_tx_fail),
++			 atomic_read(&awdl_tx_drop),
++			 awdl_txq_init ? skb_queue_len(&awdl_txq) : 0);
++}
++static const struct kernel_param_ops awdlp_bridge_ops = {
++	.set = awdlp_bridge_set, .get = awdlp_bridge_get,
++};
++module_param_cb(awdlp_bridge, &awdlp_bridge_ops, NULL, 0600);
++
++/* ---- Razr-compatible control surface (used by airdropctl / app) ----
++ * Requires the driver in global monitor mode (con_mode=4, done by airdropctl).
++ *   awdl_freq   2437 | 5220 | 5745 (default 5745 = ch149)
++ *   awdl_enable 1 = tune monitor + start NDI "awdlmon0" + bridge; 0 = bridge off
++ *   awdl_status enabled=<0|1> freq= mac= vdev= tx counters
++ *   awdl_mac    reads the NDI MAC (owly must use it: hardware ACKs it)
++ */
++static unsigned int awdl_freq_mhz = 5745;
++static bool awdl_enabled;
++static DEFINE_MUTEX(awdl_ctl_lock);
++
++static int awdl_freq_to_chan(unsigned int f)
++{
++	switch (f) {
++	case 6: case 2437: return 6;
++	case 44: case 5220: return 44;
++	case 149: case 5745: return 149;
++	}
++	return 0;
++}
++
++static int awdl_enable_set(const char *val, const struct kernel_param *kp)
++{
++	struct hdd_context *hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
++	struct hdd_adapter *mon, *ndi;
++	bool on;
++	int chan, ret = 0, i;
++	char buf[8];
++
++	(void)kp;
++	if (kstrtobool(val, &on))
++		return -EINVAL;
++	if (!hdd_ctx)
++		return -ENODEV;
++	mutex_lock(&awdl_ctl_lock);
++	if (!on) {
++		WRITE_ONCE(awdl_adapter, NULL);
++		awdl_enabled = false;
++		if (awdl_txq_init) {
++			cancel_work_sync(&awdl_tx_work);
++			skb_queue_purge(&awdl_txq);
++		}
++		/* Delete the NDI through the full firmware path BEFORE the driver
++		 * leaves monitor mode; tearing down monitor with a live NDI makes
++		 * WCN3990 firmware assert in _RATE_peer_ctxt_free.
++		 */
++		ndi = hdd_get_adapter_by_iface_name(hdd_ctx, (char *)awdlp_ndi_name);
++		if (ndi) {
++			rtnl_lock();
++			ret = hdd_ndi_delete(ndi->session_id, (char *)awdlp_ndi_name, 1);
++			rtnl_unlock();
++			for (i = 0; i < 30 && hdd_get_adapter_by_iface_name(hdd_ctx,
++					(char *)awdlp_ndi_name); i++)
++				msleep(100);
++			pr_info("AWDL: NDI delete ret=%d gone=%d\n", ret,
++				!hdd_get_adapter_by_iface_name(hdd_ctx, (char *)awdlp_ndi_name));
++		}
++		pr_info("AWDL: disabled\n");
++		goto out;
++	}
++	if (hdd_get_conparam() != QDF_GLOBAL_MONITOR_MODE) {
++		pr_err("AWDL: needs con_mode=4 (global monitor) first\n");
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	chan = awdl_freq_to_chan(awdl_freq_mhz);
++	if (!chan) {
++		ret = -EINVAL;
++		goto out;
++	}
++	mon = hdd_get_adapter(hdd_ctx, QDF_MONITOR_MODE);
++	if (mon) {
++		ret = wlan_hdd_set_mon_chan(mon, chan, CH_WIDTH_20MHZ);
++		pr_info("AWDL: monitor %s -> ch%d ret=%d\n", mon->dev->name, chan, ret);
++	}
++	ndi = hdd_get_adapter_by_iface_name(hdd_ctx, (char *)awdlp_ndi_name);
++	if (!ndi) {
++		scnprintf(buf, sizeof(buf), "%d", chan);
++		ret = awdlp_ndi_set(buf, NULL);
++		if (ret)
++			goto out;
++		for (i = 0; i < 30; i++) {	/* wait for NDI create rsp */
++			ndi = hdd_get_adapter_by_iface_name(hdd_ctx,
++						(char *)awdlp_ndi_name);
++			if (ndi && WLAN_HDD_GET_STATION_CTX_PTR(ndi)->conn_info.connState ==
++			    eConnectionState_NdiConnected)
++				break;
++			msleep(100);
++		}
++	}
++	ret = awdlp_bridge_set("1", NULL);
++	if (!ret)
++		awdl_enabled = true;
++out:
++	mutex_unlock(&awdl_ctl_lock);
++	return ret;
++}
++
++static int awdl_enable_get(char *buffer, const struct kernel_param *kp)
++{
++	(void)kp;
++	return scnprintf(buffer, PAGE_SIZE, "%d\n", awdl_enabled ? 1 : 0);
++}
++
++static int awdl_status_get(char *buffer, const struct kernel_param *kp)
++{
++	struct hdd_adapter *a = READ_ONCE(awdl_adapter);
++
++	(void)kp;
++	return scnprintf(buffer, PAGE_SIZE,
++		"enabled=%d freq=%u mac=%pM vdev=%d con_mode=%d tx_sent=%d tx_fail=%d tx_drop=%d fw_submitted=%d fw_completed=%d\n",
++		awdl_enabled ? 1 : 0, awdl_freq_mhz,
++		a ? a->mac_addr.bytes : (uint8_t *)"\0\0\0\0\0\0",
++		a ? a->session_id : -1, hdd_get_conparam(),
++		atomic_read(&awdl_tx_sent), atomic_read(&awdl_tx_fail),
++		atomic_read(&awdl_tx_drop), atomic_read(awdlp_submitted_ptr()),
++		atomic_read(awdlp_completed_ptr()));
++}
++
++static int awdl_mac_get(char *buffer, const struct kernel_param *kp)
++{
++	struct hdd_adapter *a = READ_ONCE(awdl_adapter);
++
++	(void)kp;
++	return a ? scnprintf(buffer, PAGE_SIZE, "%pM\n", a->mac_addr.bytes)
++		 : scnprintf(buffer, PAGE_SIZE, "none\n");
++}
++
++static int awdl_mac_set(const char *val, const struct kernel_param *kp)
++{
++	(void)val; (void)kp;	/* NDI MAC is fixed by the driver; read it back */
++	return 0;
++}
++
++static int awdl_freq_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int f;
++
++	(void)kp;
++	if (kstrtouint(val, 10, &f) || !awdl_freq_to_chan(f))
++		return -EINVAL;
++	awdl_freq_mhz = f == 6 ? 2437 : f == 44 ? 5220 : f == 149 ? 5745 : f;
++	return 0;
++}
++
++static int awdl_freq_get(char *buffer, const struct kernel_param *kp)
++{
++	(void)kp;
++	return scnprintf(buffer, PAGE_SIZE, "%u\n", awdl_freq_mhz);
++}
++
++static const struct kernel_param_ops awdl_enable_ops = { .set = awdl_enable_set, .get = awdl_enable_get };
++static const struct kernel_param_ops awdl_status_ops = { .get = awdl_status_get };
++static const struct kernel_param_ops awdl_mac_ops = { .set = awdl_mac_set, .get = awdl_mac_get };
++static const struct kernel_param_ops awdl_freq_ops = { .set = awdl_freq_set, .get = awdl_freq_get };
++module_param_cb(awdl_enable, &awdl_enable_ops, NULL, 0644);
++module_param_cb(awdl_status, &awdl_status_ops, NULL, 0444);
++module_param_cb(awdl_mac, &awdl_mac_ops, NULL, 0644);
++module_param_cb(awdl_freq, &awdl_freq_ops, NULL, 0644);
+diff --git a/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_nan_datapath.c b/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_nan_datapath.c
+index 156bbbef8..c38e2cae3 100644
+--- a/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_nan_datapath.c
++++ b/drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_nan_datapath.c
+@@ -38,6 +38,8 @@
+ #include "nan_public_structs.h"
+ #include <cdp_txrx_misc.h>
+ 
++static bool awdlp_use_awdl_bssid; /* AWDLP probe */
++
+ /**
+  * hdd_ndp_print_ini_config()- Print nan datapath specific INI configuration
+  * @hdd_ctx: handle to hdd context
+@@ -201,6 +203,10 @@ static int hdd_ndi_start_bss(struct hdd_adapter *adapter,
+ 	qdf_mem_copy((void *)(roam_profile->BSSIDs.bssid),
+ 		&adapter->mac_addr.bytes[0],
+ 		QDF_MAC_ADDR_SIZE);
++	if (awdlp_use_awdl_bssid) { /* AWDLP: bssid override */
++		static const uint8_t awdl_bssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
++		qdf_mem_copy(roam_profile->BSSIDs.bssid, awdl_bssid, 6);
++	}
+ 
+ 	roam_profile->AuthType.numEntries = 1;
+ 	roam_profile->AuthType.authType[0] = eCSR_AUTH_TYPE_OPEN_SYSTEM;
+@@ -314,9 +320,17 @@ void hdd_ndp_event_handler(struct hdd_adapter *adapter,
+ 			   eCsrRoamResult roam_result)
+ {
+ 	bool success;
+-	struct wlan_objmgr_psoc *psoc = wlan_vdev_get_psoc(adapter->vdev);
++	struct wlan_objmgr_psoc *psoc;
+ 	uint8_t sta_id;
+ 
++	/* AWDL: guard - during SSR the NDI vdev can already be destroyed */
++	if (!adapter || !adapter->vdev) {
++		hdd_err("NDP event %d/%d for adapter without vdev, ignoring",
++			roam_status, roam_result);
++		return;
++	}
++	psoc = wlan_vdev_get_psoc(adapter->vdev);
++
+ 	if (roam_status == eCSR_ROAM_NDP_STATUS_UPDATE) {
+ 		switch (roam_result) {
+ 		case eCSR_ROAM_RESULT_NDI_CREATE_RSP:
+@@ -952,3 +966,5 @@ void hdd_ndp_peer_departed_handler(uint8_t vdev_id, uint16_t sta_id,
+ 		qdf_event_set(&adapter->peer_cleanup_done);
+ 	}
+ }
++
++#include "wlan_hdd_awdlp.h"
+diff --git a/drivers/staging/qcacld-3.0/core/wma/src/wma_awdl_probe.h b/drivers/staging/qcacld-3.0/core/wma/src/wma_awdl_probe.h
+new file mode 100755
+index 000000000..547747f7c
+--- /dev/null
++++ b/drivers/staging/qcacld-3.0/core/wma/src/wma_awdl_probe.h
+@@ -0,0 +1,461 @@
++/*
++ * wma_awdl_probe.h - Gate 0 firmware feasibility probe for AWDL on
++ * WCN3990 / qcacld-3.0 5.2.x (Xiaomi Mi 8 Pro, sdm845).
++ *
++ * Included at the end of wma_data.c so it can reuse the static
++ * wma_update_tx_send_params(). Adds three root-only (0600) parameters
++ * under /sys/module/wlan/parameters/:
++ *
++ *   awdlp_report  (read)   firmware WMI service bits, vdev table and
++ *                          TX completion statistics
++ *   awdlp_tx      (write)  "<vdev_id> <freq|0> <retries> <hexframe>"
++ *                          sends one raw 802.11 frame through
++ *                          wlan_mgmt_txrx_mgmt_frame_tx(); frames whose
++ *                          FC starts 0x88 go out with
++ *                          tx_params_valid + frame_type=DATA
++ *   awdlp_rxf     (write)  "<vdev_id> <freq> <mac> <0|1>"
++ *                          WMI_VDEV_ADD_MAC_ADDR_TO_RX_FILTER_CMDID;
++ *                          firmware reply is logged by target_if_p2p.c
++ *
++ * Nothing runs unless a parameter is written. Probe only: no bridge,
++ * no new interfaces.
++ */
++
++#include <linux/moduleparam.h>
++#include <linux/kernel.h>
++#include <linux/ctype.h>
++#include <linux/delay.h>
++#include "wlan_mgmt_txrx_utils_api.h"
++#include "wlan_objmgr_vdev_obj.h"
++#include "wlan_objmgr_peer_obj.h"
++#include "wlan_p2p_public_struct.h"
++
++#define AWDLP_MAX_FRAME 1600
++#define AWDLP_HIST 16
++
++static atomic_t awdlp_submitted = ATOMIC_INIT(0);
++static atomic_t awdlp_submit_fail = ATOMIC_INIT(0);
++static atomic_t awdlp_completed = ATOMIC_INIT(0);
++/* completion status histogram, index = status (clamped) */
++static atomic_t awdlp_status_cnt[8];
++static DEFINE_SPINLOCK(awdlp_lock);
++static uint32_t awdlp_hist_status[AWDLP_HIST];
++static uint8_t awdlp_hist_fc0[AWDLP_HIST];
++static unsigned int awdlp_hist_pos;
++static int awdlp_last_rxf_rc = -1;
++
++static QDF_STATUS awdlp_ota_comp(void *ctx, qdf_nbuf_t buf,
++				 uint32_t status, void *params)
++{
++	unsigned long flags;
++	uint8_t fc0 = 0;
++
++	(void)ctx;
++	(void)params;
++	if (buf && qdf_nbuf_data(buf))
++		fc0 = qdf_nbuf_data(buf)[0];
++	atomic_inc(&awdlp_completed);
++	atomic_inc(&awdlp_status_cnt[status < 7 ? status : 7]);
++	spin_lock_irqsave(&awdlp_lock, flags);
++	awdlp_hist_status[awdlp_hist_pos % AWDLP_HIST] = status;
++	awdlp_hist_fc0[awdlp_hist_pos % AWDLP_HIST] = fc0;
++	awdlp_hist_pos++;
++	spin_unlock_irqrestore(&awdlp_lock, flags);
++	pr_debug("AWDLP: tx-comp fc0=%02x status=%u\n", fc0, status);
++	if (buf)
++		cds_packet_free(buf);
++	return QDF_STATUS_SUCCESS;
++}
++
++static int awdlp_tx_set(const char *val, const struct kernel_param *kp)
++{
++	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
++	struct wlan_objmgr_vdev *vdev;
++	struct wlan_objmgr_peer *peer;
++	struct wmi_mgmt_params mgmt;
++	unsigned int vdev_id, freq, retries;
++	const char *hex;
++	size_t hexlen, len;
++	uint8_t *data;
++	qdf_nbuf_t buf;
++	QDF_STATUS status;
++	int n = 0;
++
++	(void)kp;
++	if (!wma || !wma->wmi_handle || !wma->psoc)
++		return -ENODEV;
++	if (sscanf(val, "%u %u %u %n", &vdev_id, &freq, &retries, &n) != 3 ||
++	    !n)
++		return -EINVAL;
++	hex = skip_spaces(val + n);
++	hexlen = strlen(hex);
++	while (hexlen && isspace(hex[hexlen - 1]))
++		hexlen--;
++	if (hexlen < 48 || (hexlen & 1) || hexlen / 2 > AWDLP_MAX_FRAME)
++		return -EINVAL;
++	len = hexlen / 2;
++
++	vdev = wlan_objmgr_get_vdev_by_id_from_psoc(wma->psoc, vdev_id,
++						    WLAN_MGMT_NB_ID);
++	if (!vdev) {
++		pr_err("AWDLP: no vdev %u\n", vdev_id);
++		return -ENOENT;
++	}
++	peer = wlan_vdev_get_selfpeer(vdev);
++	if (!peer || QDF_IS_STATUS_ERROR(
++		wlan_objmgr_peer_try_get_ref(peer, WLAN_MGMT_NB_ID))) {
++		pr_err("AWDLP: no self peer on vdev %u\n", vdev_id);
++		wlan_objmgr_vdev_release_ref(vdev, WLAN_MGMT_NB_ID);
++		return -ENOENT;
++	}
++
++	status = cds_packet_alloc(len, (void **)&data, (void **)&buf);
++	if (QDF_IS_STATUS_ERROR(status)) {
++		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
++		wlan_objmgr_vdev_release_ref(vdev, WLAN_MGMT_NB_ID);
++		return -ENOMEM;
++	}
++	if (hex2bin(data, hex, len)) {
++		cds_packet_free(buf);
++		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
++		wlan_objmgr_vdev_release_ref(vdev, WLAN_MGMT_NB_ID);
++		return -EINVAL;
++	}
++
++	qdf_mem_zero(&mgmt, sizeof(mgmt));
++	mgmt.tx_frame = buf;
++	mgmt.frm_len = len;
++	mgmt.vdev_id = vdev_id;
++	mgmt.pdata = data;
++	mgmt.chanfreq = freq;
++	mgmt.macaddr = data + 4;	/* addr1 */
++	mgmt.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
++	mgmt.use_6mbps = (freq > 3000 || (!freq));
++	mgmt.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
++	mgmt.tx_params_valid = true;
++	wma_update_tx_send_params(&mgmt.tx_param, RATEID_6MBPS);
++	mgmt.tx_param.retry_limit = retries > 15 ? 15 : retries;
++	mgmt.tx_param.bw_mask = BIT(2); /* 20 MHz, matches the Razr patch */
++	if (data[0] == 0x88)
++		mgmt.tx_param.frame_type = WMA_TX_SEND_DATA_TYPE;
++
++	status = wlan_mgmt_txrx_mgmt_frame_tx(peer, wma, buf, NULL,
++					      awdlp_ota_comp,
++					      WLAN_UMAC_COMP_MLME, &mgmt);
++	wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
++	wlan_objmgr_vdev_release_ref(vdev, WLAN_MGMT_NB_ID);
++	if (QDF_IS_STATUS_ERROR(status)) {
++		atomic_inc(&awdlp_submit_fail);
++		pr_err("AWDLP: submit fail vdev=%u freq=%u fc=%02x%02x len=%zu status=%d\n",
++		       vdev_id, freq, data[1], data[0], len, status);
++		cds_packet_free(buf);
++		return -EIO;
++	}
++	atomic_inc(&awdlp_submitted);
++	pr_debug("AWDLP: submitted vdev=%u freq=%u fc=%02x%02x len=%zu data=%d\n",
++		vdev_id, freq, data[1], data[0], len,
++		mgmt.tx_param.frame_type);
++	return 0;
++}
++
++static int awdlp_rxf_set(const char *val, const struct kernel_param *kp)
++{
++	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
++	struct p2p_set_mac_filter param;
++	unsigned int vdev_id, freq, set, m[6];
++	QDF_STATUS status;
++	int i;
++
++	(void)kp;
++	if (!wma || !wma->wmi_handle)
++		return -ENODEV;
++	if (sscanf(val, "%u %u %x:%x:%x:%x:%x:%x %u", &vdev_id, &freq,
++		   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], &set) != 9)
++		return -EINVAL;
++	qdf_mem_zero(&param, sizeof(param));
++	param.vdev_id = vdev_id;
++	param.freq = freq;
++	param.set = !!set;
++	for (i = 0; i < 6; i++)
++		param.mac[i] = m[i];
++	if (!wmi_service_enabled(wma->wmi_handle, wmi_service_vdev_rx_filter))
++		pr_warn("AWDLP: firmware does not advertise vdev_rx_filter, sending anyway\n");
++	status = wmi_send_set_mac_addr_rx_filter_cmd(wma->wmi_handle, &param);
++	awdlp_last_rxf_rc = status;
++	pr_info("AWDLP: rxfilter cmd vdev=%u freq=%u mac=%pM set=%u -> %d (reply logged as AWDLP: rxfilter-evt)\n",
++		vdev_id, freq, param.mac, param.set, status);
++	return QDF_IS_STATUS_ERROR(status) ? -EIO : 0;
++}
++
++static int awdlp_report_get(char *buffer, const struct kernel_param *kp)
++{
++	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
++	int off = 0, i;
++	unsigned long flags;
++
++	(void)kp;
++	if (!wma || !wma->wmi_handle)
++		return scnprintf(buffer, PAGE_SIZE, "no wma\n");
++
++#define AWDLP_SVC(s) off += scnprintf(buffer + off, PAGE_SIZE - off, \
++	"svc %-28s %d\n", #s, wmi_service_enabled(wma->wmi_handle, s))
++	AWDLP_SVC(wmi_service_mgmt_tx_wmi);
++	AWDLP_SVC(wmi_service_mgmt_tx_htt);
++	AWDLP_SVC(wmi_service_offchan_tx_wmi);
++	AWDLP_SVC(wmi_service_offchan_data_tid_support);
++	AWDLP_SVC(wmi_service_vdev_rx_filter);
++	AWDLP_SVC(wmi_service_nan);
++	AWDLP_SVC(wmi_service_nan_data);
++	AWDLP_SVC(wmi_service_nan_vdev);
++	AWDLP_SVC(wmi_service_packet_capture_support);
++#undef AWDLP_SVC
++
++	for (i = 0; i < wma->max_bssid; i++) {
++		struct wlan_objmgr_vdev *v =
++			wlan_objmgr_get_vdev_by_id_from_psoc(wma->psoc, i,
++							     WLAN_MGMT_NB_ID);
++		if (!v)
++			continue;
++		off += scnprintf(buffer + off, PAGE_SIZE - off,
++				 "vdev %d type=%u subtype=%u mac=%pM selfpeer=%d\n",
++				 i, wma->interfaces[i].type,
++				 wma->interfaces[i].sub_type,
++				 wlan_vdev_mlme_get_macaddr(v),
++				 wlan_vdev_get_selfpeer(v) != NULL);
++		wlan_objmgr_vdev_release_ref(v, WLAN_MGMT_NB_ID);
++	}
++
++	off += scnprintf(buffer + off, PAGE_SIZE - off,
++			 "tx submitted=%d submit_fail=%d completed=%d\n",
++			 atomic_read(&awdlp_submitted),
++			 atomic_read(&awdlp_submit_fail),
++			 atomic_read(&awdlp_completed));
++	off += scnprintf(buffer + off, PAGE_SIZE - off, "status_cnt");
++	for (i = 0; i < 8; i++)
++		off += scnprintf(buffer + off, PAGE_SIZE - off, " %d:%d", i,
++				 atomic_read(&awdlp_status_cnt[i]));
++	off += scnprintf(buffer + off, PAGE_SIZE - off, "\nrecent");
++	spin_lock_irqsave(&awdlp_lock, flags);
++	for (i = 0; i < AWDLP_HIST && i < awdlp_hist_pos; i++) {
++		unsigned int j = (awdlp_hist_pos - 1 - i) % AWDLP_HIST;
++
++		off += scnprintf(buffer + off, PAGE_SIZE - off, " %02x/%u",
++				 awdlp_hist_fc0[j], awdlp_hist_status[j]);
++	}
++	spin_unlock_irqrestore(&awdlp_lock, flags);
++	off += scnprintf(buffer + off, PAGE_SIZE - off,
++			 "\nlast_rxf_cmd_rc=%d\n", awdlp_last_rxf_rc);
++	return off;
++}
++
++static int awdlp_noget(char *buffer, const struct kernel_param *kp)
++{
++	(void)kp;
++	return scnprintf(buffer, PAGE_SIZE, "write-only\n");
++}
++
++static const struct kernel_param_ops awdlp_tx_ops = {
++	.set = awdlp_tx_set, .get = awdlp_noget,
++};
++static const struct kernel_param_ops awdlp_rxf_ops = {
++	.set = awdlp_rxf_set, .get = awdlp_noget,
++};
++static const struct kernel_param_ops awdlp_report_ops = {
++	.set = NULL, .get = awdlp_report_get,
++};
++
++module_param_cb(awdlp_tx, &awdlp_tx_ops, NULL, 0600);
++module_param_cb(awdlp_rxf, &awdlp_rxf_ops, NULL, 0600);
++module_param_cb(awdlp_report, &awdlp_report_ops, NULL, 0400);
++
++/* ---- v2: mgmt RX tap (called from wma_mgmt_rx_process before dispatch) ---- */
++static atomic_t awdlp_rx_awdl = ATOMIC_INIT(0);
++static atomic_t awdlp_rx_action = ATOMIC_INIT(0);
++static atomic_t awdlp_rx_mgmt = ATOMIC_INIT(0);
++static uint32_t awdlp_rx_last_chan;
++static int32_t awdlp_rx_last_rssi;
++static uint8_t awdlp_rx_last_src[6];
++static atomic_t awdlp_bcn_chan[200];
++static atomic_t awdlp_watch_hits = ATOMIC_INIT(0);
++static uint8_t awdlp_watch_bssid[6] = {0x44, 0xf7, 0x70, 0xe1, 0xa6, 0x63};
++
++void awdlp_mgmt_rx_tap(const uint8_t *f, uint32_t len,
++		       struct mgmt_rx_event_params *p);
++void awdlp_mgmt_rx_tap(const uint8_t *f, uint32_t len,
++		       struct mgmt_rx_event_params *p)
++{
++	atomic_inc(&awdlp_rx_mgmt);
++	/* scan debug: beacons/probe-resp per channel + one watched BSSID */
++	if (len >= 24 && (f[0] == 0x80 || f[0] == 0x50)) {
++		unsigned int ch = p->channel;
++		if (ch < 200)
++			atomic_inc(&awdlp_bcn_chan[ch]);
++		if (!memcmp(f + 16, awdlp_watch_bssid, 6))
++			atomic_inc(&awdlp_watch_hits);
++	}
++	if (len < 28 || f[0] != 0xd0)
++		return;
++	atomic_inc(&awdlp_rx_action);
++	if (f[24] == 127 && f[25] == 0x00 && f[26] == 0x17 && f[27] == 0xf2) {
++		atomic_inc(&awdlp_rx_awdl);
++		awdlp_rx_last_chan = p->channel;
++		awdlp_rx_last_rssi = p->rssi;
++		memcpy(awdlp_rx_last_src, f + 10, 6);
++		pr_info_ratelimited("AWDLP: rx AWDL action src=%pM bssid=%pM chan=%u rssi=%d len=%u\n",
++				    f + 10, f + 16, p->channel, p->rssi, len);
++	}
++}
++
++static int awdlp_rx_get(char *buffer, const struct kernel_param *kp)
++{
++	(void)kp;
++	return scnprintf(buffer, PAGE_SIZE,
++			 "mgmt=%d action=%d awdl=%d last_src=%pM last_chan=%u last_rssi=%d\n",
++			 atomic_read(&awdlp_rx_mgmt), atomic_read(&awdlp_rx_action),
++			 atomic_read(&awdlp_rx_awdl), awdlp_rx_last_src,
++			 awdlp_rx_last_chan, awdlp_rx_last_rssi);
++}
++static int awdlp_scan_get(char *buffer, const struct kernel_param *kp)
++{
++	int off = 0, ch;
++
++	(void)kp;
++	off += scnprintf(buffer + off, PAGE_SIZE - off, "watch %pM hits=%d\nbcn/probe-resp per chan:",
++			 awdlp_watch_bssid, atomic_read(&awdlp_watch_hits));
++	for (ch = 0; ch < 200; ch++)
++		if (atomic_read(&awdlp_bcn_chan[ch]))
++			off += scnprintf(buffer + off, PAGE_SIZE - off, " %d:%d", ch,
++					 atomic_read(&awdlp_bcn_chan[ch]));
++	off += scnprintf(buffer + off, PAGE_SIZE - off, "\n");
++	return off;
++}
++static const struct kernel_param_ops awdlp_scan_ops = { .get = awdlp_scan_get };
++module_param_cb(awdlp_scan, &awdlp_scan_ops, NULL, 0444);
++static const struct kernel_param_ops awdlp_rx_ops = { .get = awdlp_rx_get };
++module_param_cb(awdlp_rx, &awdlp_rx_ops, NULL, 0400);
++
++/* ---- v3: vdev up with an arbitrary BSSID (AWDL BSSID on the NDI vdev) ---- */
++static int awdlp_vdev_up_set(const char *val, const struct kernel_param *kp)
++{
++	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
++	struct vdev_up_params param = {0};
++	unsigned int vdev_id, m[6];
++	uint8_t bssid[6];
++	QDF_STATUS status;
++	int i;
++
++	(void)kp;
++	if (!wma)
++		return -ENODEV;
++	if (sscanf(val, "%u %x:%x:%x:%x:%x:%x", &vdev_id, &m[0], &m[1], &m[2],
++		   &m[3], &m[4], &m[5]) != 7 || vdev_id >= wma->max_bssid)
++		return -EINVAL;
++	for (i = 0; i < 6; i++)
++		bssid[i] = m[i];
++	/* firmware asserts in _wlan_vdev_up without a BSS peer: create it first */
++	status = wma_create_peer(wma, cds_get_context(QDF_MODULE_ID_TXRX),
++				 wma->interfaces[vdev_id].handle, bssid,
++				 WMI_PEER_TYPE_DEFAULT, vdev_id, false);
++	pr_info("AWDLP: create bss peer %pM on vdev %u -> %d\n", bssid, vdev_id, status);
++	if (QDF_IS_STATUS_ERROR(status))
++		return -EIO;
++	msleep(200);
++	param.vdev_id = vdev_id;
++	param.assoc_id = 0;
++	status = wma_send_vdev_up_to_fw(wma, &param, bssid);
++	pr_info("AWDLP: vdev_up vdev=%u bssid=%pM -> %d\n", vdev_id, bssid, status);
++	return QDF_IS_STATUS_ERROR(status) ? -EIO : 0;
++}
++static const struct kernel_param_ops awdlp_vdev_up_ops = {
++	.set = awdlp_vdev_up_set, .get = awdlp_noget,
++};
++module_param_cb(awdlp_vdev_up, &awdlp_vdev_up_ops, NULL, 0600);
++
++/* ---- bridge TX: raw 802.11 frame -> firmware mgmt TX on <vdev_id> ---- */
++static unsigned int awdlp_data_rate = 207;	/* HT MCS7: phone->Apple 212 -> ~1035 KB/s */
++module_param(awdlp_data_rate, uint, 0644);
++
++int awdlp_wma_tx_frame(uint8_t vdev_id, const uint8_t *frame, uint32_t len);
++int awdlp_wma_tx_frame(uint8_t vdev_id, const uint8_t *frame, uint32_t len)
++{
++	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
++	struct wlan_objmgr_vdev *vdev;
++	struct wlan_objmgr_peer *peer;
++	struct wmi_mgmt_params mgmt;
++	uint8_t *data;
++	qdf_nbuf_t buf;
++	QDF_STATUS status;
++	int waited = 0;
++
++	if (!wma || !wma->psoc || len < 24 || len > AWDLP_MAX_FRAME)
++		return -EINVAL;
++	/* keep in-flight mgmt TX under the firmware descriptor budget */
++	while (atomic_read(&awdlp_submitted) - atomic_read(&awdlp_completed) > 32 &&
++	       waited < 50) {
++		usleep_range(500, 1000);
++		waited++;
++	}
++	vdev = wlan_objmgr_get_vdev_by_id_from_psoc(wma->psoc, vdev_id,
++						    WLAN_MGMT_NB_ID);
++	if (!vdev)
++		return -ENOENT;
++	peer = wlan_vdev_get_selfpeer(vdev);
++	if (!peer || QDF_IS_STATUS_ERROR(
++		wlan_objmgr_peer_try_get_ref(peer, WLAN_MGMT_NB_ID))) {
++		wlan_objmgr_vdev_release_ref(vdev, WLAN_MGMT_NB_ID);
++		return -ENOENT;
++	}
++	status = cds_packet_alloc(len, (void **)&data, (void **)&buf);
++	if (QDF_IS_STATUS_ERROR(status)) {
++		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
++		wlan_objmgr_vdev_release_ref(vdev, WLAN_MGMT_NB_ID);
++		return -ENOMEM;
++	}
++	memcpy(data, frame, len);
++	qdf_mem_zero(&mgmt, sizeof(mgmt));
++	mgmt.tx_frame = buf;
++	mgmt.frm_len = len;
++	mgmt.vdev_id = vdev_id;
++	mgmt.pdata = data;
++	mgmt.chanfreq = 0;		/* NDI home channel */
++	mgmt.macaddr = data + 4;
++	mgmt.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
++	mgmt.use_6mbps = 1;
++	mgmt.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
++	mgmt.tx_params_valid = true;
++	wma_update_tx_send_params(&mgmt.tx_param, RATEID_6MBPS);
++	mgmt.tx_param.bw_mask = BIT(2);
++	if (data[0] == 0x88) {
++		unsigned int r = READ_ONCE(awdlp_data_rate);
++
++		mgmt.tx_param.frame_type = WMA_TX_SEND_DATA_TYPE;
++		mgmt.tx_param.retry_limit = 7;
++		/* awdlp_data_rate: 0 = legacy 6 Mbps, 2xx = HT MCS xx, 3xx = VHT MCS xx */
++		if (r >= 200 && r < 400) {
++			mgmt.tx_param.preamble_type = BIT(r / 100);	/* 2=HT 3=VHT */
++			mgmt.tx_param.mcs_mask = BIT(r % 100);
++			mgmt.tx_param.nss_mask = BIT(0);
++			mgmt.tx_param.bw_mask = BIT(2);			/* 20 MHz */
++		}
++	} else {
++		mgmt.tx_param.retry_limit = 1;
++	}
++	status = wlan_mgmt_txrx_mgmt_frame_tx(peer, wma, buf, NULL,
++					      awdlp_ota_comp,
++					      WLAN_UMAC_COMP_MLME, &mgmt);
++	wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
++	wlan_objmgr_vdev_release_ref(vdev, WLAN_MGMT_NB_ID);
++	if (QDF_IS_STATUS_ERROR(status)) {
++		atomic_inc(&awdlp_submit_fail);
++		cds_packet_free(buf);
++		return -EIO;
++	}
++	atomic_inc(&awdlp_submitted);
++	return 0;
++}
++
++/* exported counters for hdd-side status */
++atomic_t *awdlp_submitted_ptr(void);
++atomic_t *awdlp_completed_ptr(void);
++atomic_t *awdlp_submitted_ptr(void) { return &awdlp_submitted; }
++atomic_t *awdlp_completed_ptr(void) { return &awdlp_completed; }
+diff --git a/drivers/staging/qcacld-3.0/core/wma/src/wma_data.c b/drivers/staging/qcacld-3.0/core/wma/src/wma_data.c
+index 5f3c76247..a62a5f323 100644
+--- a/drivers/staging/qcacld-3.0/core/wma/src/wma_data.c
++++ b/drivers/staging/qcacld-3.0/core/wma/src/wma_data.c
+@@ -3231,3 +3231,5 @@ void wma_rx_mic_error_ind(void *scn_handle, uint16_t vdev_id, void *wh)
+ 
+ 	wma_indicate_err(OL_RX_ERR_TKIP_MIC, &err_info);
+ }
++
++#include "wma_awdl_probe.h"
+diff --git a/drivers/staging/qcacld-3.0/core/wma/src/wma_dev_if.c b/drivers/staging/qcacld-3.0/core/wma/src/wma_dev_if.c
+index 1821e2b26..24c12ea71 100644
+--- a/drivers/staging/qcacld-3.0/core/wma/src/wma_dev_if.c
++++ b/drivers/staging/qcacld-3.0/core/wma/src/wma_dev_if.c
+@@ -1,3 +1,4 @@
++#include <linux/delay.h>
+ /*
+  * Copyright (c) 2013-2018, 2020 The Linux Foundation. All rights reserved.
+  *
+@@ -532,13 +533,16 @@ static QDF_STATUS wma_self_peer_remove(tp_wma_handle wma_handle,
+ 
+ 	qdf_status = wma_remove_peer(wma_handle,
+ 				     del_sta_self_req_param->self_mac_addr,
+-				     vdev_id, peer, false);
++				     vdev_id, peer,
++				     wma_handle->interfaces[vdev_id].type ==
++				     WMI_VDEV_TYPE_MONITOR);
+ 	if (QDF_IS_STATUS_ERROR(qdf_status)) {
+ 		WMA_LOGE(FL("wma_remove_peer is failed"));
+ 		goto error;
+ 	}
+ 
+-	if (wmi_service_enabled(wma_handle->wmi_handle,
++	if (wma_handle->interfaces[vdev_id].type != WMI_VDEV_TYPE_MONITOR &&
++	    wmi_service_enabled(wma_handle->wmi_handle,
+ 				wmi_service_sync_delete_cmds)) {
+ 		sta_self_wmi_rsp =
+ 			qdf_mem_malloc(sizeof(struct del_sta_self_rsp_params));
+@@ -598,9 +602,15 @@ static void wma_handle_monitor_mode_vdev_detach(tp_wma_handle wma,
+ 		wma_remove_vdev_req(wma, vdev_id,
+ 				    WMA_TARGET_REQ_TYPE_VDEV_STOP);
+ 	}
++	/* AWDL: let fw finish the (unacknowledged) monitor vdev stop before
++	 * down/peer/vdev delete; WCN3990 FW asserts in _RATE_peer_ctxt_free
++	 * when the delete races the stop.
++	 */
++	msleep(200);
+ 
+ 	if (wma_send_vdev_down_to_fw(wma, vdev_id) != QDF_STATUS_SUCCESS)
+ 		WMA_LOGE("Failed to send vdev down cmd: vdev %d", vdev_id);
++	msleep(100);
+ }
+ 
+ static QDF_STATUS wma_handle_vdev_detach(tp_wma_handle wma_handle,
+@@ -866,7 +876,8 @@ QDF_STATUS wma_vdev_detach(tp_wma_handle wma_handle,
+ 			pdel_sta_self_req_param = NULL;
+ 			return status;
+ 		}
+-		if (!wmi_service_enabled(wma_handle->wmi_handle,
++		if (iface->type == WMI_VDEV_TYPE_MONITOR ||
++		    !wmi_service_enabled(wma_handle->wmi_handle,
+ 				wmi_service_sync_delete_cmds))
+ 			status = wma_handle_vdev_detach(wma_handle,
+ 				pdel_sta_self_req_param, generateRsp);
+@@ -2276,10 +2287,6 @@ int wma_vdev_stop_resp_handler(void *handle, uint8_t *cmd_param_info,
+ 
+ 	WMA_LOGD("%s: Enter", __func__);
+ 
+-	/* Ignore stop_response in Monitor mode */
+-	if (cds_get_conparam() == QDF_GLOBAL_MONITOR_MODE)
+-		return QDF_STATUS_SUCCESS;
+-
+ 	param_buf = (WMI_VDEV_STOPPED_EVENTID_param_tlvs *) cmd_param_info;
+ 	if (!param_buf) {
+ 		WMA_LOGE("Invalid event buffer");
+@@ -2296,6 +2303,14 @@ int wma_vdev_stop_resp_handler(void *handle, uint8_t *cmd_param_info,
+ 
+ 	iface = &wma->interfaces[resp_event->vdev_id];
+ 
++	/* Ignore stop_response in Monitor mode.
++	 * AWDL: only the monitor vdev - an NDI (AirDrop) in monitor mode
++	 * needs its stop response or its delete times out and triggers SSR.
++	 */
++	if (cds_get_conparam() == QDF_GLOBAL_MONITOR_MODE &&
++	    iface->type == WMI_VDEV_TYPE_MONITOR)
++		return QDF_STATUS_SUCCESS;
++
+ 	/* vdev in stopped state, no more waiting for key */
+ 	iface->is_waiting_for_key = false;
+ 
+@@ -2636,10 +2651,13 @@ struct cdp_vdev *wma_vdev_attach(tp_wma_handle wma_handle,
+ 
+ 	if (wma_vdev_uses_self_peer(self_sta_req->type,
+ 				    self_sta_req->sub_type)) {
++		/* AWDL: monitor self peer host-only - WCN3990 FW asserts in
++		 * _RATE_peer_ctxt_free when a monitor vdev's peer is deleted */
+ 		ret = wma_create_peer(wma_handle, txrx_pdev, txrx_vdev_handle,
+ 				      self_sta_req->self_mac_addr,
+ 				      WMI_PEER_TYPE_DEFAULT,
+-				      self_sta_req->session_id, false);
++				      self_sta_req->session_id,
++				      self_sta_req->type == WMI_VDEV_TYPE_MONITOR);
+ 		if (QDF_IS_STATUS_ERROR(ret)) {
+ 			WMA_LOGE("%s: Failed to create peer", __func__);
+ 			status = QDF_STATUS_E_FAILURE;
+diff --git a/drivers/staging/qcacld-3.0/core/wma/src/wma_mgmt.c b/drivers/staging/qcacld-3.0/core/wma/src/wma_mgmt.c
+index b49bbb41f..44c2e92bf 100644
+--- a/drivers/staging/qcacld-3.0/core/wma/src/wma_mgmt.c
++++ b/drivers/staging/qcacld-3.0/core/wma/src/wma_mgmt.c
+@@ -4365,6 +4365,7 @@ static void wma_mem_endianness_based_copy(
+  *
+  * Return: 0 for success or error code
+  */
++void awdlp_mgmt_rx_tap(const uint8_t *f, uint32_t len, struct mgmt_rx_event_params *p);
+ static int wma_mgmt_rx_process(void *handle, uint8_t *data,
+ 				  uint32_t data_len)
+ {
+@@ -4452,6 +4453,7 @@ static int wma_mgmt_rx_process(void *handle, uint8_t *data,
+ 		return -EINVAL;
+ 	}
+ 
++	awdlp_mgmt_rx_tap(qdf_nbuf_data(wbuf), mgmt_rx_params->buf_len, mgmt_rx_params);
+ 	status = mgmt_txrx_rx_handler(psoc, wbuf, mgmt_rx_params);
+ 	if (status != QDF_STATUS_SUCCESS) {
+ 		qdf_mem_free(mgmt_rx_params);

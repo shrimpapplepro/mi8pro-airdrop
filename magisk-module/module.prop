@@ -1,0 +1,6 @@
+id=razr-airdrop
+name=Mi 8 Pro — Native AirDrop (AWDL / owly)
+version=1.0.0-mi8
+versionCode=100
+author=Th0rgal (qualcomm-airdrop), Mi 8 Pro port by shrimpapplepro
+description=AirDrop on the Xiaomi Mi 8 Pro (WCN3990): AirDrop mode = monitor + NDI on ch149 with owly; needs the Mi 8 AWDL kernel. Wi-Fi is off while AirDrop is on.
