@@ -1,6 +1,7 @@
 package com.th0rgal.razrairdrop
 
 import android.animation.ValueAnimator
+import android.app.KeyguardManager
 import android.content.Context
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
@@ -10,6 +11,7 @@ import android.graphics.RectF
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
@@ -68,6 +70,8 @@ class AirDropIslandOverlay(private val context: Context) {
         val detail: String = "",       // e.g. "11.2 / 24.9 MB"
         val progress: Int = -1,        // 0..100 or -1 for indeterminate
         var expanded: Boolean = false, // compact/expanded toggle for TRANSFER
+        /** The incoming request this is about, or -1. */
+        val request: Int = -1,
     )
 
     // ── Colours ───────────────────────────────────────────────────────────────
@@ -197,12 +201,56 @@ class AirDropIslandOverlay(private val context: Context) {
 
     // ── Public API ────────────────────────────────────────────────────────────
 
+    /** What was shown last, until it's hidden. */
+    @Volatile private var shown: IslandData? = null
+
+    /** An incoming transfer always ends with a message. If that got lost, don't stay forever. */
+    private val forgotten = Runnable {
+        val now = shown
+        if (now != null && now.request >= 0 && now.stage == Stage.TRANSFER) hide()
+    }
+
+    /** Some apps, such as Files and Settings, let nothing be drawn over them, and we aren't told. */
+    private val unanswered = Runnable {
+        val now = shown
+        if (now?.stage == Stage.ASK) AirDropLiveUpdate.show(context, now)
+    }
+
+    /** The user accepted this request: from the prompt to a progress bar. */
+    fun accepted(request: Int) {
+        val now = shown
+        if (now?.request == request && now.stage == Stage.ASK) {
+            show(now.copy(stage = Stage.TRANSFER, detail = "Receiving…", progress = -1))
+        }
+    }
+
+    /** Hides what is shown, if it's about this request. */
+    fun hideRequest(request: Int) {
+        if (shown?.request == request) hide()
+    }
+
+    /** The receiver was started or stopped: whatever it was busy with is over, but for this request. */
+    fun receiverChanged(pending: Int?) {
+        val now = shown
+        when {
+            // Left by an earlier process of ours
+            now == null -> AirDropLiveUpdate.hide(context)
+            now.request >= 0 && now.request != pending && now.stage != Stage.DONE -> hide()
+        }
+    }
+
     fun show(data: IslandData) {
+        shown = data
+        handler.removeCallbacks(forgotten)
+        handler.removeCallbacks(unanswered)
+        if (data.request >= 0) handler.postDelayed(forgotten, FORGOTTEN_MS)
         if (AirDropLiveUpdate.supported) {
             if (!pillAlongsideLiveUpdate()) { AirDropLiveUpdate.show(context, data); return }
             // Chip can't fit next to this notch: Live Update for shade/lock screen + our pill on top.
-            // The pill's Accept card is the prompt, so don't also post a heads-up for ASK.
-            if (data.stage == Stage.ASK) AirDropLiveUpdate.remember(data) else AirDropLiveUpdate.show(context, data)
+            // The pill's Accept card is the prompt, so don't also post a heads-up for ASK,
+            // unless the pill can't be seen or isn't answered.
+            if (data.stage != Stage.ASK || locked()) AirDropLiveUpdate.show(context, data)
+            else handler.postDelayed(unanswered, UNANSWERED_MS)
         }
         handler.post {
             if (!hasOverlayPermission()) {
@@ -226,7 +274,7 @@ class AirDropIslandOverlay(private val context: Context) {
                 view!!.invalidate()
                 when (data.stage) {
                     Stage.TRANSFER -> if (data.progress < 0) startSpinning() else stopSpinning()
-                    Stage.DONE     -> { stopSpinning(); scheduleDismiss(2500) }
+                    Stage.DONE     -> { stopSpinning(); scheduleDismiss(DONE_MS) }
                     else           -> { stopSpinning(); cancelDismiss() }
                 }
                 return@post
@@ -242,13 +290,21 @@ class AirDropIslandOverlay(private val context: Context) {
 
             when (data.stage) {
                 Stage.TRANSFER -> if (data.progress < 0) startSpinning() else stopSpinning()
-                Stage.DONE     -> { stopSpinning(); scheduleDismiss(2500) }
+                Stage.DONE     -> { stopSpinning(); scheduleDismiss(DONE_MS) }
                 else           -> { stopSpinning(); cancelDismiss() }
             }
         }
     }
 
+    /** The lock screen covers the pill. */
+    private fun locked(): Boolean =
+        context.getSystemService(PowerManager::class.java)?.isInteractive == false ||
+            context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+
     fun hide() {
+        shown = null
+        handler.removeCallbacks(forgotten)
+        handler.removeCallbacks(unanswered)
         if (AirDropLiveUpdate.supported) {
             AirDropLiveUpdate.hide(context)
             if (!pillAlongsideLiveUpdate()) return
@@ -302,7 +358,7 @@ class AirDropIslandOverlay(private val context: Context) {
         queryCutout()
 
         val v = IslandView(context, data)
-        v.onDecline      = { handleDecline() }
+        v.onDecline      = { handleDecline(v) }
         v.onAccept       = { handleAccept(v) }
         v.onToggleExpand = { v.data = v.data.copy(expanded = !v.data.expanded); v.requestLayout(); v.invalidate() }
 
@@ -386,18 +442,17 @@ class AirDropIslandOverlay(private val context: Context) {
         dismissRunnable = null
     }
 
-    private fun handleDecline() {
+    private fun handleDecline(v: IslandView) {
+        val request = v.data.request
         hide()
-        context.sendBroadcast(
-            android.content.Intent(AirDropBroadcastReceiver.ACTION_DECLINE_REQUEST)
-                .setPackage(context.packageName)
-        )
+        context.sendBroadcast(AirDropBroadcastReceiver.answer(context, request, accept = false))
     }
 
     private fun handleAccept(v: IslandView) {
         // Collapse immediately into compact transfer pill (progress = -1 = indeterminate)
         val transferData = v.data.copy(stage = Stage.TRANSFER, expanded = false, detail = "Receiving…", progress = -1)
         v.data = transferData
+        shown = transferData
         if (belowNotch) {
             expandFraction = 0f; v.expandFraction = 0f; v.requestLayout()
             animateAppear(from = 0.85f, to = 1f)
@@ -405,10 +460,7 @@ class AirDropIslandOverlay(private val context: Context) {
             animateExpand(from = expandFraction, to = 0f)
         }
         startSpinning()
-        context.sendBroadcast(
-            android.content.Intent(AirDropBroadcastReceiver.ACTION_ACCEPT_REQUEST)
-                .setPackage(context.packageName)
-        )
+        context.sendBroadcast(AirDropBroadcastReceiver.answer(context, transferData.request, accept = true))
     }
 
     // ── dp / sp helpers ───────────────────────────────────────────────────────
@@ -809,6 +861,10 @@ class AirDropIslandOverlay(private val context: Context) {
 
     companion object {
         private const val TAG = "AirDropIsland"
+        /** How long "Sent" or "Received" stays. */
+        const val DONE_MS = 2_500L
+        private const val FORGOTTEN_MS = 60_000L
+        private const val UNANSWERED_MS = 4_000L
 
         private const val PILL_H_DP                   = 44f
         private const val PILL_COMPACT_W_DP           = 160f

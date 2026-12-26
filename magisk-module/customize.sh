@@ -1,29 +1,17 @@
 #!/system/bin/sh
-# Magisk / KernelSU module installer for Mi 8 Pro Native AirDrop
+# Magisk installer
 SKIPUNZIP=0
 
-ui_print "*************************************************"
-ui_print " Mi 8 Pro — Native AirDrop (AWDL / owly)"
-ui_print " Needs the Mi 8 AWDL kernel"
-ui_print "*************************************************"
+ui_print "- AirDrop for the Mi 8 Pro (AWDL / Owly)"
 
-if [ ! -e /sys/module/wlan/parameters/awdl_enable ]; then
-  ui_print "! Warning: running kernel has no AWDL support yet"
-fi
-
-if [ ! -f "$MODPATH/bin/owly" ]; then
-  abort "! Missing bin/owly in module zip"
+[ -f "$MODPATH/bin/owly" ] || abort "! bin/owly is missing in this zip"
+if [ ! -e /sys/module/wlan/parameters/awdlp_ndi ]; then
+  ui_print "! The running kernel can't do AirDrop yet. Flash the Mi 8 AWDL kernel."
 fi
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
+set_perm_recursive "$MODPATH/bin" 0 0 0755 0755
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/uninstall.sh" 0 0 0755
-set_perm "$MODPATH/bin/owly" 0 0 0755
-set_perm "$MODPATH/bin/airdropctl" 0 0 0755
-set_perm "$MODPATH/bin/airdropd" 0 0 0755
 
-mkdir -p /data/adb/razr-airdrop
-chmod 0755 /data/adb/razr-airdrop
-
-ui_print "- Installed to $MODPATH"
-ui_print "- Reboot to start airdropd"
+ui_print "- Restart the phone to finish"

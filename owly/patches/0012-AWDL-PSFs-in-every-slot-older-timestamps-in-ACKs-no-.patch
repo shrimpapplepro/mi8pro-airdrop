@@ -1,0 +1,645 @@
+From 02797da72256011ed0ac42d47979e4d882ab2146 Mon Sep 17 00:00:00 2001
+From: shrimpapplepro <96687059+shrimpapplepro@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 07:19:29 +0800
+Subject: [PATCH 12/21] AWDL: PSFs in every slot, older timestamps in ACKs, no
+ packet above 1500 bytes
+
+---
+ crates/owly-awdl/src/driver.rs    | 35 +++++++-----
+ crates/owly-awdl/src/ip.rs        | 84 ++++++++++++++++++++++++++++
+ crates/owly-awdl/src/node.rs      | 71 ++++++++++++-----------
+ crates/owly-awdl/src/peer.rs      | 22 ++++++++
+ crates/owly-awdl/tests/driver.rs  | 44 ++++++++++++++-
+ crates/owly-awdl/tests/node.rs    | 93 +++++++++++++++++++++++++++++++
+ crates/owly-cli/src/standalone.rs | 15 ++---
+ 7 files changed, 308 insertions(+), 56 deletions(-)
+
+diff --git a/crates/owly-awdl/src/driver.rs b/crates/owly-awdl/src/driver.rs
+index 4c777c7..f5d1f0e 100644
+--- a/crates/owly-awdl/src/driver.rs
++++ b/crates/owly-awdl/src/driver.rs
+@@ -256,9 +256,20 @@ impl<A: Air, N: Netif> Driver<A, N> {
+         });
+     }
+ 
+-    fn outbound(&mut self, packets: Vec<Ipv6Packet>) {
+-        let now = self.now();
+-        self.handle(Input::Burst { now, packets });
++    /// Sends the packets the host has waiting, `first` before them, as far as
++    /// there is room.
++    fn from_host(&mut self, first: Option<Ipv6Packet>) {
++        let most = self.room().min(BATCH);
++        let mut packets: Vec<Ipv6Packet> = first.into_iter().collect();
++        while packets.len() < most
++            && let Some(packet) = self.netif.try_recv()
++        {
++            packets.push(packet);
++        }
++        if !packets.is_empty() {
++            let now = self.now();
++            self.handle(Input::Burst { now, packets });
++        }
+     }
+ 
+     fn handle(&mut self, input: Input) {
+@@ -430,7 +441,7 @@ impl<A: Air, N: Netif> Driver<A, N> {
+         let s = self.node.stats();
+         let l = &self.lateness;
+         tracing::info!(
+-            "STATS tx_action {} tx_unicast {} tx_multicast {} tx_amsdu {} | radio full {} gave up {} | rx_action {} rx_data {} rx_malformed {} delivered {} | order late {} missing {} repeats {} | dropped no_peer {} queue {} expired {} | syn held {} released {} | no_overlap {} | timer late avg {} µs max {} µs",
++            "STATS tx_action {} tx_unicast {} tx_multicast {} tx_amsdu {} | radio full {} gave up {} | rx_action {} rx_data {} rx_malformed {} delivered {} | order late {} missing {} repeats {} | dropped no_peer {} queue {} expired {} too long {} | syn held {} released {} | no_overlap {} | timer late avg {} µs max {} µs",
+             s.tx_action,
+             s.tx_unicast,
+             s.tx_multicast,
+@@ -447,6 +458,7 @@ impl<A: Air, N: Netif> Driver<A, N> {
+             s.dropped_no_peer,
+             s.dropped_queue_full,
+             s.dropped_expired,
++            s.dropped_too_long,
+             s.syn_held,
+             s.syn_released,
+             s.no_overlap,
+@@ -480,21 +492,14 @@ async fn run<A: Air, N: Netif>(mut d: Driver<A, N>) -> Result<(), String> {
+                         }
+                     }
+                     d.netif.flush();
++                    // A peer that sends faster than this reads has a frame
++                    // ready every time, and its TCP waits for the ACKs in here.
++                    d.from_host(None);
+                 }
+                 Err(e) => return Err(e.to_string()),
+             },
+             r = d.netif.recv(), if d.room() > 0 => match r {
+-                Ok(packet) => {
+-                    let most = d.room().min(BATCH);
+-                    let mut packets = Vec::with_capacity(most);
+-                    packets.push(packet);
+-                    while packets.len() < most
+-                        && let Some(packet) = d.netif.try_recv()
+-                    {
+-                        packets.push(packet);
+-                    }
+-                    d.outbound(packets);
+-                }
++                Ok(packet) => d.from_host(Some(packet)),
+                 Err(e) => return Err(e.to_string()),
+             },
+             _ = tokio::time::sleep_until(wake) => {
+diff --git a/crates/owly-awdl/src/ip.rs b/crates/owly-awdl/src/ip.rs
+index 52491db..6704665 100644
+--- a/crates/owly-awdl/src/ip.rs
++++ b/crates/owly-awdl/src/ip.rs
+@@ -84,6 +84,41 @@ impl Ipv6Packet {
+         flags == 0x02 && offset >= 20 && tcp.len() == offset
+     }
+ 
++    /// Makes the timestamp that a TCP ACK echoes (RFC 7323) `ticks` older,
++    /// if the packet is such an ACK and nothing else. Says whether it was.
++    pub fn age_echo(&mut self, ticks: u32) -> bool {
++        let Some(tcp) = upper(&self.data, TCP).filter(|t| t.len() >= 20) else {
++            return false;
++        };
++        let headers = usize::from(tcp[12] >> 4) * 4;
++        // FIN, SYN, RST, PSH, ACK, URG
++        if tcp[13] & 0x3f != 0x10 || headers != tcp.len() {
++            return false;
++        }
++        let mut at = 20;
++        let echo = loop {
++            match tcp.get(at..) {
++                Some([1, ..]) => at += 1,
++                Some([8, 10, rest @ ..]) if rest.len() >= 8 => break at + 6,
++                Some([kind, len, ..]) if *kind != 0 && *len >= 2 => at += usize::from(*len),
++                _ => return false,
++            }
++        };
++        let end = HEADER_LEN + headers;
++        let (src, dst) = match self.addrs() {
++            Some(a) => a,
++            None => return false,
++        };
++        let tcp = &mut self.data[HEADER_LEN..end];
++        let field: &mut [u8] = &mut tcp[echo..echo + 4];
++        let old = u32::from_be_bytes([field[0], field[1], field[2], field[3]]);
++        field.copy_from_slice(&old.wrapping_sub(ticks).to_be_bytes());
++        tcp[16..18].fill(0);
++        let sum = checksum(src, dst, TCP, tcp);
++        tcp[16..18].copy_from_slice(&sum.to_be_bytes());
++        true
++    }
++
+     /// An ICMPv6 echo request from `src` to `dst`, link-local to
+     /// link-local.
+     pub fn echo_request(
+@@ -194,6 +229,55 @@ mod tests {
+         assert!(!tcp(0x10, &[]).is_bare_syn_to(US), "ACK");
+     }
+ 
++    /// A TCP segment with these flags, options and payload, and a right
++    /// checksum.
++    fn segment(flags: u8, options: &[u8], payload: &[u8]) -> Ipv6Packet {
++        let mut p = tcp(flags, &[options, payload].concat());
++        let (s, d) = p.addrs().unwrap();
++        let seg = &mut p.data[HEADER_LEN..];
++        seg[12] = ((20 + options.len()) / 4 << 4) as u8;
++        let sum = checksum(s, d, TCP, seg);
++        seg[16..18].copy_from_slice(&sum.to_be_bytes());
++        p
++    }
++
++    #[test]
++    fn a_bare_acks_echo_is_made_older_and_nothing_else() {
++        // As Linux writes them: two NOPs, then the timestamps; and with a
++        // selective ACK after them.
++        let times = [1, 1, 8, 10, 1, 2, 3, 4, 0, 0, 1, 0];
++        let sack = [&times[..], &[1, 1, 5, 10, 0, 0, 0, 1, 0, 0, 0, 2]].concat();
++        for options in [&times[..], &sack[..]] {
++            let before = segment(0x10, options, &[]);
++            let mut p = before.clone();
++            assert!(p.age_echo(300));
++            let echo = HEADER_LEN + 20 + 8;
++            assert_eq!(p.data[echo..echo + 4], (256u32.wrapping_sub(300)).to_be_bytes());
++            let (s, d) = p.addrs().unwrap();
++            assert_eq!(checksum(s, d, TCP, &p.data[HEADER_LEN..]), 0);
++            for (i, (a, b)) in before.data.iter().zip(&p.data).enumerate() {
++                let theirs = (echo..echo + 4).contains(&i) || (56..58).contains(&i);
++                assert!(theirs || a == b, "byte {i} changed");
++            }
++        }
++        for mut p in [
++            segment(0x12, &times, &[]),
++            segment(0x11, &times, &[]),
++            segment(0x14, &times, &[]),
++            segment(0x10, &times, b"data"),
++            segment(0x10, &[], &[]),
++            segment(0x10, &[1, 1, 1, 0], &[]),
++            // Options that end too early, or never.
++            segment(0x10, &[1, 1, 8, 10], &[]),
++            segment(0x10, &[5, 0, 8, 10], &[]),
++            Ipv6Packet::echo_request(US, PHONE, 1, 1, b"owly"),
++        ] {
++            let before = p.clone();
++            assert!(!p.age_echo(300));
++            assert_eq!(p, before);
++        }
++    }
++
+     #[test]
+     fn echo_requests_are_valid_icmpv6() {
+         let p = Ipv6Packet::echo_request(US, PHONE, 0x4f77, 1, b"owly");
+diff --git a/crates/owly-awdl/src/node.rs b/crates/owly-awdl/src/node.rs
+index 9730a81..6958efe 100644
+--- a/crates/owly-awdl/src/node.rs
++++ b/crates/owly-awdl/src/node.rs
+@@ -122,10 +122,15 @@ pub struct Config {
+     /// Announce two HT streams on 20 MHz, for a radio with two antennas that
+     /// has no wide rate.
+     pub two_streams: bool,
+-    /// Experiment: a PSF this many microseconds into every slot.
+-    pub x_psf: Option<u64>,
+-    /// Experiment: an echo request to every peer, likewise.
+-    pub x_echo: Option<u64>,
++    /// Send another PSF this many microseconds into every slot.
++    pub slot_psf: Option<u64>,
++    /// While a peer sends us a lot, make the timestamps our TCP ACKs echo
++    /// this many ms older. Its TCP measures by them how long its data takes
++    /// to be acknowledged, and what takes much longer it holds for lost. A
++    /// Mac does after 230 ms, but its radio leaves the channel for up to 1.2 s,
++    /// with data waiting to go out. It then starts again at one packet, and
++    /// when it doesn't notice its mistake, stays slow for many seconds.
++    pub echo_age_ms: u32,
+     /// Announce these HT capabilities instead.
+     pub ht: Option<HtCapabilities>,
+     /// Announce these VHT capabilities, whatever rate we send at.
+@@ -167,8 +172,8 @@ impl Config {
+             amsdu: false,
+             wide_rate: None,
+             two_streams: false,
+-            x_psf: None,
+-            x_echo: None,
++            slot_psf: None,
++            echo_age_ms: 0,
+             ht: None,
+             vht: None,
+             max_frame: 2304,
+@@ -196,6 +201,7 @@ pub struct Stats {
+     pub dropped_no_peer: u64,
+     pub dropped_queue_full: u64,
+     pub dropped_expired: u64,
++    pub dropped_too_long: u64,
+     pub syn_held: u64,
+     pub syn_released: u64,
+     pub no_overlap: u64,
+@@ -228,6 +234,11 @@ const SYN_HOLD_US: u64 = 2_000_000;
+ /// oldest is dropped, so a host should stop handing in packets while
+ /// [`Node::backlog`] is this long, as legacy stopped reading `awdl0`.
+ pub const UNICAST_QUEUE: usize = 128;
++/// The longest packet for a peer: what fits an ordinary network. `awdl0`'s
++/// MTU keeps below this, unless someone changes it. Apple's devices don't
++/// send longer ones over AWDL, and what they would do with one isn't for a
++/// program like this to find out.
++const MAX_PACKET: usize = 1500;
+ /// Multicast packets waiting at most, as many as legacy kept.
+ const MULTICAST_QUEUE: usize = 16;
+ const HELD_SYNS: usize = 128;
+@@ -285,8 +296,7 @@ pub struct Node {
+     next_mif: Time,
+     next_tick: Time,
+     next_echo: Time,
+-    next_xpsf: Time,
+-    next_xecho: Time,
++    next_slot_psf: Time,
+     /// Set when a burst was cut short.
+     resume: Option<Time>,
+     /// When unicast last went out.
+@@ -307,8 +317,7 @@ impl Node {
+             next_mif: now,
+             next_tick: now.plus(TICK_US),
+             next_echo: now.plus(ECHO_US),
+-            next_xpsf: now,
+-            next_xecho: now,
++            next_slot_psf: now,
+             clock,
+             cfg,
+             peers: BTreeMap::new(),
+@@ -618,8 +627,11 @@ impl Node {
+         frames: Vec<Vec<Ipv6Packet>>,
+         out: &mut Vec<Action>,
+     ) {
+-        let (known, valid) = match self.peers.get(&src) {
+-            Some(p) => (true, p.valid),
++        let (known, valid) = match self.peers.get_mut(&src) {
++            Some(p) => {
++                p.sent_us(now, frames.iter().flatten().map(|p| p.data.len()).sum());
++                (true, p.valid)
++            }
+             None => (false, false),
+         };
+         for packet in frames.into_iter().flatten() {
+@@ -666,11 +678,15 @@ impl Node {
+         }
+     }
+ 
+-    fn enqueue(&mut self, now: Time, packet: Ipv6Packet, out: &mut Vec<Action>) {
++    fn enqueue(&mut self, now: Time, mut packet: Ipv6Packet, out: &mut Vec<Action>) {
+         if packet.dst == self.cfg.addr {
+             out.push(Action::Deliver(packet));
+             return;
+         }
++        if packet.data.len() > MAX_PACKET {
++            self.stats.dropped_too_long += 1;
++            return;
++        }
+         let queue = if packet.dst.is_multicast() {
+             if self.multicast.len() == MULTICAST_QUEUE {
+                 self.multicast.pop_front();
+@@ -678,9 +694,12 @@ impl Node {
+             }
+             &mut self.multicast
+         } else {
+-            if !self.peers.contains_key(&packet.dst) {
++            let Some(peer) = self.peers.get(&packet.dst) else {
+                 self.stats.dropped_no_peer += 1;
+                 return;
++            };
++            if self.cfg.echo_age_ms > 0 && peer.sends_bulk(now) {
++                packet.age_echo(self.cfg.echo_age_ms);
+             }
+             if self.unicast.len() == UNICAST_QUEUE {
+                 self.unicast.pop_front();
+@@ -732,23 +751,12 @@ impl Node {
+                 self.enqueue(now, p, out);
+             }
+         }
+-        if let Some(at) = self.cfg.x_psf
+-            && now >= self.next_xpsf
++        if let Some(at) = self.cfg.slot_psf
++            && now >= self.next_slot_psf
+         {
+             let f = self.action_frame(now, frame::subtype::PSF);
+             out.push(Action::Transmit { at: now, frame: f });
+-            self.next_xpsf = now.plus(self.clock.next_slot_us(now) + at);
+-        }
+-        if let Some(at) = self.cfg.x_echo
+-            && now >= self.next_xecho
+-        {
+-            self.next_xecho = now.plus(self.clock.next_slot_us(now) + at);
+-            self.echo_seq = self.echo_seq.wrapping_add(1);
+-            let peers: Vec<MacAddr> = self.peers.values().filter(|p| p.valid).map(|p| p.mac).collect();
+-            for mac in peers {
+-                let p = Ipv6Packet::echo_request(self.cfg.addr, mac, ECHO_ID, self.echo_seq, ECHO_PAYLOAD);
+-                self.enqueue(now, p, out);
+-            }
++            self.next_slot_psf = now.plus(self.clock.next_slot_us(now) + at);
+         }
+         self.expire_gaps(now, out);
+         self.resume = None;
+@@ -1118,11 +1126,8 @@ impl Node {
+         if self.cfg.neighbour_echo {
+             t = t.min(self.next_echo);
+         }
+-        if self.cfg.x_psf.is_some() {
+-            t = t.min(self.next_xpsf);
+-        }
+-        if self.cfg.x_echo.is_some() {
+-            t = t.min(self.next_xecho);
++        if self.cfg.slot_psf.is_some() {
++            t = t.min(self.next_slot_psf);
+         }
+         if let Some(r) = self.resume {
+             t = t.min(r);
+diff --git a/crates/owly-awdl/src/peer.rs b/crates/owly-awdl/src/peer.rs
+index a18aa36..925fc0e 100644
+--- a/crates/owly-awdl/src/peer.rs
++++ b/crates/owly-awdl/src/peer.rs
+@@ -35,8 +35,16 @@ pub struct Peer {
+     /// It has sent a MIF and announced its version and device class: only
+     /// then is it a peer to talk to (AWDL-17).
+     pub valid: bool,
++    /// The bytes it sent us without a pause of [`BULK_PAUSE_US`], and when
++    /// the last of them came.
++    inflow: (u64, Time),
+ }
+ 
++/// A peer that sent this much is sending a file, not a request. A pause this
++/// long ends it: more than its radio is ever away from our channel.
++const BULK: u64 = 256 * 1024;
++const BULK_PAUSE_US: u64 = 3_000_000;
++
+ /// What a host is told about a peer that has turned valid.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct PeerInfo {
+@@ -47,6 +55,19 @@ pub struct PeerInfo {
+ }
+ 
+ impl Peer {
++    /// Notes `bytes` of data from it.
++    pub(crate) fn sent_us(&mut self, now: Time, bytes: usize) {
++        if now.since(self.inflow.1) > BULK_PAUSE_US {
++            self.inflow.0 = 0;
++        }
++        self.inflow = (self.inflow.0 + bytes as u64, now);
++    }
++
++    /// Whether it's sending us a lot.
++    pub fn sends_bulk(&self, now: Time) -> bool {
++        self.inflow.0 >= BULK && now.since(self.inflow.1) <= BULK_PAUSE_US
++    }
++
+     pub fn new(mac: MacAddr, now: Time) -> Peer {
+         Peer {
+             mac,
+@@ -64,6 +85,7 @@ impl Peer {
+             mif: false,
+             v2: false,
+             valid: false,
++            inflow: (0, now),
+         }
+     }
+ 
+diff --git a/crates/owly-awdl/tests/driver.rs b/crates/owly-awdl/tests/driver.rs
+index a9ca201..e2a068c 100644
+--- a/crates/owly-awdl/tests/driver.rs
++++ b/crates/owly-awdl/tests/driver.rs
+@@ -16,22 +16,38 @@ use owly_awdl::{
+ use tokio::sync::{mpsc, watch};
+ 
+ /// One end of the medium: what it sends, the other hears. While `full`,
+-/// it has no room for any frame, as a driver whose queue is full.
++/// it has no room for any frame, as a driver whose queue is full. While
++/// `busy`, it always has a frame waiting, as a radio that hears frames
++/// faster than the node takes them.
+ struct MemAir {
+     tx: mpsc::UnboundedSender<Received>,
+     rx: mpsc::UnboundedReceiver<Received>,
+     sent: Arc<AtomicUsize>,
+     full: Arc<AtomicBool>,
++    busy: Arc<AtomicBool>,
+ }
+ 
+ impl Air for MemAir {
+     async fn recv(&mut self) -> io::Result<Received> {
++        if self.busy.load(Ordering::Relaxed) {
++            return Ok(self.try_recv().expect("it always has one"));
++        }
+         self.rx
+             .recv()
+             .await
+             .ok_or_else(|| io::Error::other("the other end went"))
+     }
+ 
++    fn try_recv(&mut self) -> Option<Received> {
++        if !self.busy.load(Ordering::Relaxed) {
++            return None;
++        }
++        Some(self.rx.try_recv().unwrap_or(Received {
++            bytes: vec![0; 24],
++            rssi: None,
++        }))
++    }
++
+     fn send(&mut self, frame: Frame) -> Result<(), Frame> {
+         if self.full.load(Ordering::Relaxed) {
+             return Err(frame);
+@@ -66,6 +82,12 @@ impl Netif for MemNetif {
+         Ok(p)
+     }
+ 
++    fn try_recv(&mut self) -> Option<Ipv6Packet> {
++        let p = self.outbound.try_recv().ok()?;
++        self.read.fetch_add(1, Ordering::Relaxed);
++        Some(p)
++    }
++
+     fn deliver(&mut self, packet: Ipv6Packet) {
+         let _ = self.delivered.send(packet);
+     }
+@@ -83,6 +105,7 @@ struct Host {
+     delivered: mpsc::UnboundedReceiver<Ipv6Packet>,
+     sent: Arc<AtomicUsize>,
+     full: Arc<AtomicBool>,
++    busy: Arc<AtomicBool>,
+     read: Arc<AtomicUsize>,
+ }
+ 
+@@ -113,12 +136,14 @@ fn host_with(
+     let (up_tx, up) = watch::channel(Vec::new());
+     let sent = Arc::new(AtomicUsize::new(0));
+     let full = Arc::new(AtomicBool::new(false));
++    let busy = Arc::new(AtomicBool::new(false));
+     let read = Arc::new(AtomicUsize::new(0));
+     let air = MemAir {
+         tx,
+         rx,
+         sent: sent.clone(),
+         full: full.clone(),
++        busy: busy.clone(),
+     };
+     let netif_read = read.clone();
+     let running = driver::spawn(
+@@ -143,6 +168,7 @@ fn host_with(
+         delivered,
+         sent,
+         full,
++        busy,
+         read,
+     }
+ }
+@@ -335,3 +361,19 @@ async fn the_host_is_not_read_while_the_queue_is_full() {
+     a.running.stop();
+     b.running.stop();
+ }
++
++// A Mac sends faster than a phone's small cores read: its frames kept the
++// radio ready all the time, and the TCP ACKs it waited for went out only once
++// it paused, up to 39 ms later.
++#[tokio::test(flavor = "multi_thread")]
++async fn the_host_is_read_while_the_radio_never_falls_silent() {
++    let (a, mut b) = pair().await;
++    a.busy.store(true, Ordering::Relaxed);
++    // Until the next frame from b, a still waits for one.
++    tokio::time::sleep(Duration::from_millis(300)).await;
++    send_many(&a, 200);
++    let got = received(&mut b, 200, Duration::from_secs(3)).await;
++    assert_eq!(got, (0..200).collect::<Vec<_>>());
++    a.running.stop();
++    b.running.stop();
++}
+diff --git a/crates/owly-awdl/tests/node.rs b/crates/owly-awdl/tests/node.rs
+index c18f21e..1a32a27 100644
+--- a/crates/owly-awdl/tests/node.rs
++++ b/crates/owly-awdl/tests/node.rs
+@@ -827,3 +827,96 @@ fn a_wide_frame_is_as_long_as_the_peer_takes() {
+         assert!(frames.iter().all(|f| f + 4 <= limit), "{frames:?}");
+     }
+ }
++
++/// A TCP segment between us and the phone, carrying timestamps that echo
++/// 5000, and this much data.
++fn segment(src: MacAddr, dst: MacAddr, payload: usize) -> Ipv6Packet {
++    let mut seg = vec![0u8; 20];
++    seg[12] = 8 << 4;
++    seg[13] = 0x10;
++    seg.extend([1, 1, 8, 10, 0, 0, 0, 7]);
++    seg.extend(5000u32.to_be_bytes());
++    seg.extend(vec![0xa5; payload]);
++    let mut data = vec![0x60, 0, 0, 0];
++    data.extend((seg.len() as u16).to_be_bytes());
++    data.extend([6, 64]);
++    data.extend(src.link_local().octets());
++    data.extend(dst.link_local().octets());
++    data.extend(seg);
++    Ipv6Packet { dst, src, data }
++}
++
++/// What the ACK we send at `at` echoes once it's on the air.
++fn echoed(n: &mut Node, at: Time) -> u32 {
++    let ack = segment(US, PHONE, 0);
++    let a: Vec<Action> = n
++        .handle(Input::Outbound {
++            now: at,
++            packet: ack,
++        })
++        .collect();
++    let sent = transmits(&a)
++        .into_iter()
++        .find(|f| f.to == PHONE)
++        .expect("a fixed radio sends at once")
++        .bytes
++        .clone();
++    u32::from_be_bytes(sent[sent.len() - 4..].try_into().unwrap())
++}
++
++// A Mac's TCP gave up after 230 ms on data its radio would send in the next
++// window, and went on at 3 KB in flight instead of 1.7 MB.
++#[test]
++fn a_peer_sending_a_file_is_echoed_older_timestamps() {
++    for age in [0, 1200] {
++        let mut cfg = node(149, Presence::Fixed).config().clone();
++        cfg.echo_age_ms = age;
++        cfg.neighbour_echo = false;
++        let mut n = Node::new(cfg, START);
++        let mut t = meet(&mut n, &seq([149; SLOTS])).plus(5_000);
++        assert_eq!(echoed(&mut n, t), 5000, "no file yet");
++        // 200 kB and a pause, twice, is no file either.
++        for _ in 0..2 {
++            for _ in 0..150 {
++                feed(&mut n, t, &data_from_phone(&segment(PHONE, US, 1300)));
++                t = t.plus(100);
++            }
++            assert_eq!(echoed(&mut n, t), 5000);
++            for _ in 0..4 {
++                t = t.plus(1_000_000);
++                feed(&mut n, t, &phone_frame(subtype::PSF, &seq([149; SLOTS]), 0, 64));
++            }
++        }
++        for _ in 0..300 {
++            feed(&mut n, t, &data_from_phone(&segment(PHONE, US, 1300)));
++            t = t.plus(100);
++        }
++        assert_eq!(echoed(&mut n, t), 5000 - age);
++        // Its radio is away for this long at most.
++        t = t.plus(1_250_000);
++        feed(&mut n, t, &phone_frame(subtype::PSF, &seq([149; SLOTS]), 0, 64));
++        assert_eq!(echoed(&mut n, t), 5000 - age);
++        for _ in 0..3 {
++            t = t.plus(1_000_000);
++            feed(&mut n, t, &phone_frame(subtype::PSF, &seq([149; SLOTS]), 0, 64));
++        }
++        assert_eq!(echoed(&mut n, t), 5000, "the file is through");
++    }
++}
++
++// Peers aren't prepared for more than fits an ordinary network.
++#[test]
++fn a_packet_longer_than_any_wifis_never_goes() {
++    let mut n = node(149, Presence::Fixed);
++    let t = meet(&mut n, &seq([149; SLOTS])).plus(5_000);
++    let mut sent = |payload: usize| {
++        let packet = segment(US, PHONE, payload);
++        assert_eq!(packet.data.len(), 72 + payload);
++        let a: Vec<Action> = n.handle(Input::Outbound { now: t, packet }).collect();
++        unicast(&a)
++    };
++    assert_eq!(sent(1500 - 72), 1);
++    assert_eq!(sent(1501 - 72), 0);
++    assert_eq!(sent(4000), 0);
++    assert_eq!(n.stats().dropped_too_long, 2);
++}
+diff --git a/crates/owly-cli/src/standalone.rs b/crates/owly-cli/src/standalone.rs
+index 2df0679..72fc231 100644
+--- a/crates/owly-cli/src/standalone.rs
++++ b/crates/owly-cli/src/standalone.rs
+@@ -57,12 +57,13 @@ pub struct Args {
+     /// Use 80 MHz, and send at this rate (vht7x2) to peers near enough.
+     #[arg(long)]
+     pub wide_rate: Option<String>,
+-    /// Experiment: a PSF this many microseconds into every slot.
++    /// Send another PSF this many microseconds into every slot.
+     #[arg(long)]
+-    pub x_psf: Option<u64>,
+-    /// Experiment: a ping to every peer, likewise.
+-    #[arg(long)]
+-    pub x_echo: Option<u64>,
++    pub slot_psf: Option<u64>,
++    /// While a peer sends us a file, make the timestamps our TCP ACKs echo
++    /// this many ms older, so that its TCP outlasts its radio's absences.
++    #[arg(long, default_value_t = 0)]
++    pub echo_age: u32,
+     /// Announce these HT capabilities: the capability word and the MCS mask,
+     /// in hex (11ef:ffff).
+     #[arg(long)]
+@@ -179,8 +180,8 @@ pub async fn run(args: Args) -> Result<ExitCode, String> {
+     cfg.accept_psf_peers = true;
+     cfg.accept_addba = args.block_ack;
+     cfg.two_streams = args.two_streams;
+-    cfg.x_psf = args.x_psf;
+-    cfg.x_echo = args.x_echo;
++    cfg.slot_psf = args.slot_psf;
++    cfg.echo_age_ms = args.echo_age;
+     cfg.amsdu = args.amsdu;
+     if let Some(max) = args.max_frame {
+         cfg.max_frame = max;
+-- 
+2.50.1 (Apple Git-155)
+

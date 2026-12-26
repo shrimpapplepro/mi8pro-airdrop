@@ -1,0 +1,30 @@
+From 4ae3be4f38d6623bb8ee8779ef6e3ddafe1af706 Mon Sep 17 00:00:00 2001
+From: shrimpapplepro <96687059+shrimpapplepro@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 13:20:16 +0800
+Subject: [PATCH 19/21] CLI: exit without waiting for the thread that reads
+ standard input
+
+It cut the end of 'receive' from 4-5 s to about 1 s when standard input is a pipe that stays open.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ crates/owly-cli/src/main.rs | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/crates/owly-cli/src/main.rs b/crates/owly-cli/src/main.rs
+index c1e1102..73243af 100644
+--- a/crates/owly-cli/src/main.rs
++++ b/crates/owly-cli/src/main.rs
+@@ -108,6 +108,9 @@ fn main() -> ExitCode {
+             Command::Standalone(args) => standalone::run(args).await,
+         }
+     });
++    // Without waiting for its threads: one that reads standard input stays
++    // until there's some.
++    rt.shutdown_background();
+     match result {
+         Ok(code) => code,
+         Err(e) => {
+-- 
+2.50.1 (Apple Git-155)
+

@@ -37,23 +37,50 @@ which sends `WMI_VDEV_ADD_MAC_ADDR_TO_RX_FILTER_CMDID`; duplicates drop to ~0.
 
 ## Speed
 
-Measured with raw TCP over `awdl0` (8 MB). On macOS a socket on `awdl0` needs `SO_RECV_ANYIF` (`0x1104`) and
-`IPV6_BOUND_IF` (`125`); on the phone allow the port with `ip6tables -I INPUT -i awdl0 -p tcp --dport N -j ACCEPT`.
+Raw TCP over `awdl0` against a Mac mini (M4), both devices close together. On macOS a socket on `awdl0` needs
+`SO_RECV_ANYIF` (`0x1104`) and `IPV6_BOUND_IF` (`125`).
 
-| Direction | Before | Now |
+| Direction | 1.0 | 1.1 |
 |---|---|---|
-| Mi 8 → Mac | 212 KB/s (legacy 6 Mbps) | 1,035–1,548 KB/s (`awdlp_data_rate=207`, HT MCS7) |
-| Mac → Mi 8 | ~625 KB/s | ~625–680 KB/s |
+| Mi 8 → Mac | 1.0–1.5 MB/s | 6.5–9 MB/s |
+| Mac → Mi 8 | ~0.6 MB/s | 13–20 MB/s |
 
-- VHT rates (`3xx`) were worse than HT MCS7 (~410 KB/s).
-- Mac → Mi 8 is limited by the Mac choosing HT MCS1, one frame at a time, no Block-Ack (2.8% retries, so the link is
-  fine). Neither our TX rate, owly's presence mode nor moving AWDL to channel 44 changed that; the Mac's AWDL only
-  uses channels 149 and 6. The remaining lever is Block-Ack / A-MPDU, which needs a firmware peer for each Apple
-  device. Not done.
+A real AirDrop of 40 MB from the Mac takes 3–5 s from the click to the saved file.
+
+What it took, about in order of effect:
+
+- **Block Ack in Owly.** The Mac then sends A-MPDUs. The hardware acknowledges them once the interface's address is in
+  the RX filter, and Owly puts the frames back in order.
+- **80 MHz.** The width bits for management-frame TX are 20 = `BIT0`, 40 = `BIT1`, 80 = `BIT2`, not what the driver's
+  header says; a wrong one silently means 20 MHz. VHT MCS 7 with two streams is best. MCS 9 isn't acknowledged.
+- **A-MSDUs.** A Mac takes at most 5 packets in one.
+- **`mi8_awdl_tx.ko`.** Frames as long as the MTU, each at the rate its radiotap header asks for, and a frame that
+  wasn't acknowledged is kept until the peer is back on the channel. The firmware takes one 7.3 KB frame per 368 µs,
+  which limits sending to about 9 MB/s.
+- **Timing.** An idle Mac is on the AWDL channel for a part of each second only, and its TCP gives up on an answer after
+  about 230 ms. So `tcp_awdl.ko` keeps a fixed window on this one route, and Owly's ACKs echo older timestamps
+  (`--echo-age`).
+- **Big cores.** Frames arrive at up to 40 MB/s. The small cores are too slow, and late ACKs cost more than lost ones.
+
+Traps:
+
+- More than 32 frames or 256 KB in flight breaks the firmware until AirDrop mode is started again.
+- WCN3990 marks all frames of an A-MPDU alike in radiotap, good or bad. Check each frame's own checksum.
+- Android sets the TCP buffer limits anew for each network it joins. On mobile data they are small enough to halve the
+  speed, so Owly asks for a buffer of its own.
+- After some restarts the firmware takes every frame and sends none. `airdropctl` notices and starts over.
+
+## Names and requests
+
+- A Mac sends decomposed (NFD) names in the `/Ask`, and names as they are on disk in the archive. Compare them composed.
+- A Mac opens its AirDrop port when it hears a sender's Bluetooth advert, and closes it 20–33 s later unless the advert
+  changes. The app changes its tag every 5 s while it searches or waits for an answer.
 
 ## Known issues
 
 - Unrelated to AirDrop, also on the stock kernel: on roughly half of boots the station scan never sees 5 GHz
   channels 36–48, while monitor mode hears them. Looks firmware-internal; a reboot usually clears it.
-- Apple AWDL MAC addresses rotate and AWDL carries no device name; `airdropd` maps the sender through the
-  receiver's EUI-64 link-local address.
+- Apple AWDL MAC addresses rotate and AWDL carries no device name. The sender's name is in its request.
+- After AirDrop, Wi-Fi is sometimes back only after 10 s or more: the first 5 GHz login after the driver's mode change
+  may fail, also with nothing but the mode change done. Android tries again by itself.
+- An iPhone set to "Contacts Only" can't be found, since the phone has no sender record signed by Apple.

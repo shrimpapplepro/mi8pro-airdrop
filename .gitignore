@@ -1,4 +1,7 @@
 magisk-module/bin/owly
+magisk-module/bin/mi8radio
+magisk-module/lib/
+*.ko
 *.zip
 *.img
 *.apk

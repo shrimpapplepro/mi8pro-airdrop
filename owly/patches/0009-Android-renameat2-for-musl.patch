@@ -1,5 +1,14 @@
+From 167d52e6fd2f8141098365e7840f14a305b3a4a1 Mon Sep 17 00:00:00 2001
+From: shrimpapplepro <96687059+shrimpapplepro@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:49:05 +0800
+Subject: [PATCH 09/21] Android: renameat2 for musl
+
+---
+ crates/owly-airdrop/src/driver/staging.rs | 41 ++++++++++++++++++++++-
+ 1 file changed, 40 insertions(+), 1 deletion(-)
+
 diff --git a/crates/owly-airdrop/src/driver/staging.rs b/crates/owly-airdrop/src/driver/staging.rs
-index 6f406d1..1fbf8fb 100644
+index 6f406d1..2a0b523 100644
 --- a/crates/owly-airdrop/src/driver/staging.rs
 +++ b/crates/owly-airdrop/src/driver/staging.rs
 @@ -130,12 +130,51 @@ fn move_unique(from: &Path, dest: &Path, name: &str) -> io::Result<PathBuf> {
@@ -55,3 +64,6 @@ index 6f406d1..1fbf8fb 100644
  /// Without an atomic no-replace rename, check first. The race is with the
  /// destination's owner, not with the sender.
  #[cfg(not(target_os = "linux"))]
+-- 
+2.50.1 (Apple Git-155)
+

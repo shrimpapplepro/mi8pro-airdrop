@@ -21,22 +21,31 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import kotlin.coroutines.resume
 
 class AirDropBroadcastReceiver : BroadcastReceiver() {
 
     companion object {
         private const val TAG = "AirDropReceiver"
         const val ACTION_STATE_CHANGED = "com.th0rgal.razrairdrop.ACTION_STATE_CHANGED"
-        const val ACTION_INCOMING_REQUEST = "com.th0rgal.razrairdrop.ACTION_INCOMING_REQUEST"
+        /** Something happened to an incoming transfer: what Owly said, as JSON (see its docs/cli-json.md). */
+        const val ACTION_EVENT = "com.th0rgal.razrairdrop.ACTION_EVENT"
         const val ACTION_ACCEPT_REQUEST = "com.th0rgal.razrairdrop.ACTION_ACCEPT_REQUEST"
         const val ACTION_DECLINE_REQUEST = "com.th0rgal.razrairdrop.ACTION_DECLINE_REQUEST"
         const val ACTION_DEMO_ISLAND = "com.th0rgal.razrairdrop.ACTION_DEMO_ISLAND"
-        /** Broadcast by airdropd for auto-mode receiving (stage=transfer|done|hide). */
-        const val ACTION_TRANSFER_PROGRESS = "com.th0rgal.razrairdrop.ACTION_TRANSFER_PROGRESS"
-        /** Mi 8: a file finished saving (extras: path, sender). */
-        const val ACTION_FILE_RECEIVED = "com.th0rgal.razrairdrop.ACTION_FILE_RECEIVED"
-        /** Mi 8: a link was AirDropped (extras: url, sender). */
-        const val ACTION_LINK_RECEIVED = "com.th0rgal.razrairdrop.ACTION_LINK_RECEIVED"
+        private const val EXTRA_REQUEST_ID = "request_id"
+        /** A broadcast has to be done within 10 s. */
+        private const val SCAN_LIMIT_MS = 8_000L
+
+        /** What the Accept and Decline buttons send. */
+        fun answer(context: Context, request: Int, accept: Boolean): Intent =
+            Intent(context, AirDropBroadcastReceiver::class.java)
+                .setAction(if (accept) ACTION_ACCEPT_REQUEST else ACTION_DECLINE_REQUEST)
+                .putExtra(EXTRA_REQUEST_ID, request)
+
         private const val RECEIVED_CHANNEL_ID = "airdrop_received"
         private const val CHANNEL_ID = "airdrop_incoming"
         private const val NOTIF_ID = 8771
@@ -45,64 +54,19 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val appCtx = context.applicationContext
         when (intent.action) {
-            ACTION_FILE_RECEIVED -> {
-                val path = intent.getStringExtra("path") ?: return
-                val sender = intent.getStringExtra("sender")?.takeIf { it.isNotBlank() } ?: "AirDrop"
-                val pending = goAsync()
-                MediaScannerConnection.scanFile(appCtx, arrayOf(path), null) { _, uri ->
-                    try {
-                        showReceivedNotification(appCtx, sender, File(path).name, uri)
-                    } finally {
-                        pending.finish()
-                    }
-                }
-            }
-            ACTION_LINK_RECEIVED -> {
-                val url = intent.getStringExtra("url") ?: return
-                val sender = intent.getStringExtra("sender")?.takeIf { it.isNotBlank() } ?: "AirDrop"
-                showLinkNotification(appCtx, sender, url)
+            ACTION_EVENT -> {
+                fun json(extra: String) = intent.getStringExtra(extra)?.let { runCatching { JSONObject(it) }.getOrNull() }
+                val event = json("event") ?: return
+                onEvent(appCtx, event, json("request")?.let(IncomingRequest::parse), ask = intent.getStringExtra("mode") == "ask")
+                AirDropController.changed()
             }
             ACTION_STATE_CHANGED -> {
-                val cached = AirDropController.readCachedState()
-                if (cached != null) {
-                    AirDropBleWake.setDiscoverableActive(appCtx, cached.discoverable)
-                    if (cached.pendingRequest.isBlank()) {
-                        NotificationManagerCompat.from(appCtx).cancel(NOTIF_ID)
-                    }
-                } else {
-                    val pending = goAsync()
-                    CoroutineScope(Dispatchers.IO).launch {
-                        try {
-                            val state = AirDropController.getStatus()
-                            AirDropBleWake.setDiscoverableActive(appCtx, state.discoverable)
-                            if (state.pendingRequest.isBlank()) {
-                                NotificationManagerCompat.from(appCtx).cancel(NOTIF_ID)
-                            }
-                        } finally {
-                            pending.finish()
-                        }
-                    }
+                AirDropController.readCachedState()?.let { state ->
+                    AirDropBleWake.setDiscoverableActive(appCtx, state.discoverable)
+                    if (state.pending == null) NotificationManagerCompat.from(appCtx).cancel(NOTIF_ID)
+                    AirDropIslandOverlay.get(appCtx).receiverChanged(state.pending?.id)
                 }
-                AirDropController.requestTileSync(appCtx)
-            }
-            ACTION_INCOMING_REQUEST -> {
-                val summary = intent.getStringExtra("summary")
-                    ?.takeIf { it.isNotBlank() }
-                    ?: "Incoming AirDrop transfer"
-                Log.i(TAG, "Incoming AirDrop request: $summary")
-                val (parsedSender, parsedFile) = formatIncomingParts(summary)
-                val island = AirDropIslandOverlay.get(appCtx)
-                if (island.hasOverlayPermission()) {
-                    island.show(
-                        AirDropIslandOverlay.IslandData(
-                            sender = parsedSender,
-                            fileName = parsedFile,
-                            stage = AirDropIslandOverlay.Stage.ASK,
-                        )
-                    )
-                } else {
-                    showIncomingNotification(appCtx, summary)
-                }
+                AirDropController.changed()
                 AirDropController.requestTileSync(appCtx)
             }
             ACTION_DEMO_ISLAND -> {
@@ -133,74 +97,127 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
                     )
                 }
             }
-            ACTION_TRANSFER_PROGRESS -> {
-                // Fired by airdropd for auto-mode/ask-accept receiving.
-                // Drives the Dynamic Island through transfer → done → hide without user input.
-                val stage    = intent.getStringExtra("stage")?.lowercase() ?: "hide"
-                val sender   = intent.getStringExtra("sender")?.takeIf { it.isNotBlank() } ?: "Unknown"
-                val file     = intent.getStringExtra("file")?.takeIf { it.isNotBlank() } ?: "file"
-                val progress = intent.getIntExtra("progress", -1)
-                val detail   = intent.getStringExtra("detail").orEmpty()
-                Log.i(TAG, "Transfer progress: stage=$stage sender=$sender file=$file pct=$progress detail=$detail")
-                val island = AirDropIslandOverlay.get(appCtx)
-                when (stage) {
-                    "transfer" -> if (island.hasOverlayPermission()) {
-                        island.show(
-                            AirDropIslandOverlay.IslandData(
-                                sender   = sender,
-                                fileName = file,
-                                stage    = AirDropIslandOverlay.Stage.TRANSFER,
-                                detail   = detail,
-                                progress = progress,
-                            )
-                        )
-                    }
-                    "done" -> if (island.hasOverlayPermission()) {
-                        island.show(
-                            AirDropIslandOverlay.IslandData(
-                                sender   = sender,
-                                fileName = file,
-                                stage    = AirDropIslandOverlay.Stage.DONE,
-                                detail   = detail,
-                                progress = 100,
-                            )
-                        )
-                    }
-                    else -> island.hide()  // "hide" or unknown
-                }
-            }
-            ACTION_ACCEPT_REQUEST -> {
-                Log.i(TAG, "User tapped Accept on incoming AirDrop notification")
-                val pending = goAsync()
+            ACTION_ACCEPT_REQUEST, ACTION_DECLINE_REQUEST -> {
+                val accept = intent.action == ACTION_ACCEPT_REQUEST
+                val request = intent.getIntExtra(EXTRA_REQUEST_ID, -1)
                 NotificationManagerCompat.from(appCtx).cancel(NOTIF_ID)
-                if (AirDropLiveUpdate.supported) AirDropLiveUpdate.accepted(appCtx)
-                CoroutineScope(Dispatchers.IO).launch {
-                    try {
-                        val ok = AirDropController.acceptIncoming(appCtx)
-                        Log.i(TAG, "acceptIncoming result=$ok")
-                    } finally {
-                        pending.finish()
-                    }
-                }
-            }
-            ACTION_DECLINE_REQUEST -> {
-                Log.i(TAG, "User tapped Decline on incoming AirDrop notification")
-                val pending = goAsync()
-                NotificationManagerCompat.from(appCtx).cancel(NOTIF_ID)
-                if (AirDropLiveUpdate.supported) AirDropLiveUpdate.hide(appCtx)
-                CoroutineScope(Dispatchers.IO).launch {
-                    try {
-                        val ok = AirDropController.declineIncoming(appCtx)
-                        Log.i(TAG, "declineIncoming result=$ok")
-                    } finally {
-                        pending.finish()
-                    }
+                inBackground {
+                    val ok = AirDropController.answer(appCtx, request, accept)
+                    Log.i(TAG, "answered request $request with accept=$accept: $ok")
                 }
             }
         }
     }
 
-    private fun showIncomingNotification(context: Context, summary: String) {
+    /** Runs what takes longer than a broadcast may block. */
+    private fun inBackground(work: suspend () -> Unit) {
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                work()
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+
+    private fun onEvent(context: Context, event: JSONObject, request: IncomingRequest?, ask: Boolean) {
+        val id = event.optInt("id", -1)
+        val sender = request?.sender.orEmpty().ifBlank { "An Apple device" }
+        val island = AirDropIslandOverlay.get(context)
+
+        fun show(stage: AirDropIslandOverlay.Stage, detail: String = "", progress: Int = -1) {
+            if (!island.hasOverlayPermission()) return
+            island.show(
+                AirDropIslandOverlay.IslandData(
+                    sender = sender,
+                    fileName = request?.summary.orEmpty(),
+                    stage = stage,
+                    detail = detail,
+                    progress = progress,
+                    request = id,
+                )
+            )
+        }
+
+        when (event.optString("event")) {
+            "request" -> {
+                PeerNames.put(context, request?.mac, request?.sender.orEmpty())
+                AirDropLiveUpdate.forgetFailure(context)
+                when {
+                    !ask -> show(AirDropIslandOverlay.Stage.TRANSFER, "Receiving…")
+                    island.hasOverlayPermission() -> show(AirDropIslandOverlay.Stage.ASK)
+                    request != null -> showIncomingNotification(context, request)
+                }
+            }
+            // The sender gave up, or nobody answered.
+            "withdrawn" -> {
+                island.hideRequest(id)
+                NotificationManagerCompat.from(context).cancel(NOTIF_ID)
+            }
+            "progress" -> {
+                val bytes = event.optLong("bytes")
+                val total = request?.bytes
+                if (total == null) {
+                    show(AirDropIslandOverlay.Stage.TRANSFER, megabytes(bytes))
+                } else {
+                    show(
+                        AirDropIslandOverlay.Stage.TRANSFER,
+                        "${megabytes(minOf(bytes, total))} / ${megabytes(total)}",
+                        // 100 % is for when it's saved.
+                        (bytes * 100 / total).toInt().coerceIn(1, 99),
+                    )
+                }
+            }
+            "received" -> {
+                val paths = event.optJSONArray("paths").strings()
+                show(AirDropIslandOverlay.Stage.DONE, progress = 100)
+                if (paths.isNotEmpty()) inBackground {
+                    showReceivedNotification(context, sender, paths, scan(context, paths))
+                }
+            }
+            "urls" -> {
+                val urls = event.optJSONArray("urls").strings()
+                show(AirDropIslandOverlay.Stage.DONE, progress = 100)
+                urls.forEach { showLinkNotification(context, sender, it) }
+                inBackground { urls.forEach { AirDropController.saveLink(sender, it) } }
+            }
+            "failed" -> {
+                val reason = event.optString("reason")
+                Log.w(TAG, "receiving from $sender failed: $reason")
+                island.hideRequest(id)
+                AirDropLiveUpdate.failed(
+                    context,
+                    "Couldn't receive from $sender",
+                    if ("sender left" in reason) "The connection ended before everything had arrived."
+                    else reason.replaceFirstChar { it.uppercase() },
+                )
+            }
+        }
+    }
+
+    private fun megabytes(bytes: Long): String = when {
+        bytes >= 1L shl 20 -> "%.1f MB".format(bytes / 1048576.0)
+        bytes >= 1L shl 10 -> "%.1f KB".format(bytes / 1024.0)
+        else -> "$bytes B"
+    }
+
+    /** Has the gallery and other apps know about new files. The result is the first one's address for them. */
+    private suspend fun scan(context: Context, paths: List<String>): Uri? = withTimeoutOrNull(SCAN_LIMIT_MS) {
+        suspendCancellableCoroutine { done ->
+            var left = paths.size
+            var first: Uri? = null
+            MediaScannerConnection.scanFile(context, paths.toTypedArray(), null) { path, uri ->
+                synchronized(paths) {
+                    if (path == paths[0]) first = uri
+                    left -= 1
+                    if (left == 0 && done.isActive) done.resume(first)
+                }
+            }
+        }
+    }
+
+    private fun showIncomingNotification(context: Context, request: IncomingRequest) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
         val audioAttrs = AudioAttributes.Builder()
@@ -226,9 +243,8 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
             return
         }
 
-        // Parse "sender" vs "file" from summary like "Thomas's iPhone wants to share photo.jpg"
-        // The airdropd summary is typically "<Name> wants to share <file>" or similar.
-        val (notifTitle, notifBody) = formatIncomingTitle(summary)
+        val notifTitle = "\u201c${request.sender}\u201d would like to share"
+        val notifBody = request.summary
 
         val openIntent = PendingIntent.getActivity(
             context,
@@ -241,13 +257,13 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
         val acceptIntent = PendingIntent.getBroadcast(
             context,
             1,
-            Intent(context, AirDropBroadcastReceiver::class.java).setAction(ACTION_ACCEPT_REQUEST),
+            answer(context, request.id, accept = true),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val declineIntent = PendingIntent.getBroadcast(
             context,
             2,
-            Intent(context, AirDropBroadcastReceiver::class.java).setAction(ACTION_DECLINE_REQUEST),
+            answer(context, request.id, accept = false),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
@@ -271,42 +287,6 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
         NotificationManagerCompat.from(context).notify(NOTIF_ID, notif)
     }
 
-    /**
-     * Parse the airdropd summary string into a heads-up title + body that mirror Apple's style:
-     *   Title: `"Thomas's iPhone" would like to share`
-     *   Body:  the file name / description, or the full summary if parsing fails
-     */
-    private fun formatIncomingTitle(summary: String): Pair<String, String> {
-        val (sender, file) = formatIncomingParts(summary)
-        return "\u201c$sender\u201d would like to share" to file
-    }
-
-    /**
-     * Returns (sender, fileName) for use in both notification and island overlay.
-     */
-    private fun formatIncomingParts(summary: String): Pair<String, String> {
-        // Try to split on common airdropd patterns:
-        //  "Thomas's iPhone wants to share photo.jpg"
-        //  "photo.jpg from Thomas's iPhone"
-        //  "Incoming from Thomas's iPhone: photo.jpg"
-        val wantsTo = Regex("""^(.+?)\s+wants?\s+to\s+share\s+(.+)$""", RegexOption.IGNORE_CASE)
-        val fromColon = Regex("""^[Ii]ncoming\s+from\s+(.+?):\s+(.+)$""")
-        val fileFrom = Regex("""^(.+?)\s+from\s+(.+)$""", RegexOption.IGNORE_CASE)
-
-        wantsTo.find(summary)?.let { m ->
-            return m.groupValues[1].trim() to m.groupValues[2].trim()
-        }
-        fromColon.find(summary)?.let { m ->
-            return m.groupValues[1].trim() to m.groupValues[2].trim()
-        }
-        fileFrom.find(summary)?.let { m ->
-            // "file from sender"
-            return m.groupValues[2].trim() to m.groupValues[1].trim()
-        }
-        // Fallback
-        return "Unknown" to summary
-    }
-
     private fun ensureReceivedChannel(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         if (nm.getNotificationChannel(RECEIVED_CHANNEL_ID) == null) {
@@ -323,26 +303,29 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
 
-    private fun showReceivedNotification(context: Context, sender: String, name: String, uri: Uri?) {
+    /** One for each transfer. It opens the file, or the list of downloads when there are several. */
+    private fun showReceivedNotification(context: Context, sender: String, paths: List<String>, uri: Uri?) {
         if (!canNotify(context)) return
         ensureReceivedChannel(context)
-        val view = if (uri != null) {
+        val names = paths.map { File(it).name }
+        val view = if (uri != null && paths.size == 1) {
             Intent(Intent.ACTION_VIEW).setDataAndType(uri, context.contentResolver.getType(uri) ?: "*/*")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         } else {
             Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        val pi = PendingIntent.getActivity(context, name.hashCode(), view,
+        val tag = paths.first().hashCode()
+        val pi = PendingIntent.getActivity(context, tag, view,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val n = NotificationCompat.Builder(context, RECEIVED_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle("AirDrop from $sender")
-            .setContentText(name)
+            .setContentText(names.singleOrNull() ?: "${names.size} files")
             .setContentIntent(pi)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .build()
-        NotificationManagerCompat.from(context).notify(("f" + name).hashCode(), n)
+        if (names.size > 1) n.setStyle(NotificationCompat.BigTextStyle().bigText(names.joinToString("\n")))
+        NotificationManagerCompat.from(context).notify(tag, n.build())
     }
 
     private fun showLinkNotification(context: Context, sender: String, url: String) {

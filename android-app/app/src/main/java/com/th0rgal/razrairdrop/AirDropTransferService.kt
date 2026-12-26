@@ -6,32 +6,37 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.io.File
 
 /**
  * Foreground service (connectedDevice type) that runs the actual AirDrop transfer
  * so the user can close ShareActivity immediately after tapping a peer.
  *
- * Start via [AirDropTransferService.startSend] / [AirDropTransferService.startSendUrl].
- * The service handles staging-dir cleanup when the transfer finishes.
+ * Start via [AirDropTransferService.startSend], [AirDropTransferService.startSendText] or
+ * [AirDropTransferService.startSendUrl].
  */
 class AirDropTransferService : Service() {
 
     companion object {
+        private const val TAG = "AirDropTransfer"
         private const val CHANNEL_ID = "airdrop_transfer"
         private const val NOTIF_ID = 8772
 
@@ -41,35 +46,35 @@ class AirDropTransferService : Service() {
         private const val EXTRA_PEER_RSSI = "peer_rssi"
         private const val EXTRA_PEER_VIA_AIRDROP = "peer_via_airdrop"
         private const val EXTRA_PEER_KIND = "peer_kind"
-        private const val EXTRA_FILE_PATHS = "file_paths"
+        private const val EXTRA_NAMES = "names"
+        private const val EXTRA_TEXT = "text"
         private const val EXTRA_URL = "url"
-        private const val EXTRA_STAGING_DIR = "staging_dir"
 
-        fun startSend(
-            context: Context,
-            peer: AirDropPeer,
-            filePaths: List<String>,
-            stagingDir: File?,
-        ) {
-            val intent = buildBaseIntent(context, peer, stagingDir).apply {
-                putStringArrayListExtra(EXTRA_FILE_PATHS, ArrayList(filePaths))
+        fun startSend(context: Context, peer: AirDropPeer, uris: List<Uri>, names: List<String>) {
+            val intent = intentFor(context, peer).apply {
+                // Lets the service read them after the share sheet is gone
+                clipData = ClipData(null, arrayOf("*/*"), ClipData.Item(uris.first())).apply {
+                    uris.drop(1).forEach { addItem(ClipData.Item(it)) }
+                }
+                putStringArrayListExtra(EXTRA_NAMES, ArrayList(names))
             }
-            context.startForegroundService(intent)
+            try {
+                context.startForegroundService(Intent(intent).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+            } catch (_: SecurityException) {
+                // The other app didn't let us read one of them. The service finds out which.
+                context.startForegroundService(intent)
+            }
         }
 
-        fun startSendUrl(
-            context: Context,
-            peer: AirDropPeer,
-            url: String,
-            stagingDir: File?,
-        ) {
-            val intent = buildBaseIntent(context, peer, stagingDir).apply {
-                putExtra(EXTRA_URL, url)
-            }
-            context.startForegroundService(intent)
+        fun startSendText(context: Context, peer: AirDropPeer, text: String) {
+            context.startForegroundService(intentFor(context, peer).putExtra(EXTRA_TEXT, text))
         }
 
-        private fun buildBaseIntent(context: Context, peer: AirDropPeer, stagingDir: File?) =
+        fun startSendUrl(context: Context, peer: AirDropPeer, url: String) {
+            context.startForegroundService(intentFor(context, peer).putExtra(EXTRA_URL, url))
+        }
+
+        private fun intentFor(context: Context, peer: AirDropPeer) =
             Intent(context, AirDropTransferService::class.java).apply {
                 putExtra(EXTRA_PEER_ID, peer.id)
                 putExtra(EXTRA_PEER_NAME, peer.name)
@@ -77,12 +82,14 @@ class AirDropTransferService : Service() {
                 peer.rssi?.let { putExtra(EXTRA_PEER_RSSI, it) }
                 putExtra(EXTRA_PEER_VIA_AIRDROP, peer.discoveredViaAirDrop)
                 putExtra(EXTRA_PEER_KIND, peer.kind.name)
-                stagingDir?.absolutePath?.let { putExtra(EXTRA_STAGING_DIR, it) }
             }
     }
 
-    private val job = SupervisorJob()
-    private val scope = CoroutineScope(Dispatchers.IO + job)
+    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+
+    /** Transfers on their way, and those of them whose receiver hasn't answered yet. */
+    private var running = 0
+    private var asking = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -105,8 +112,6 @@ class AirDropTransferService : Service() {
         val peerKind = runCatching {
             DeviceKind.valueOf(intent.getStringExtra(EXTRA_PEER_KIND) ?: "OTHER")
         }.getOrDefault(DeviceKind.OTHER)
-        val stagingDirPath = intent.getStringExtra(EXTRA_STAGING_DIR)
-        val stagingDir = stagingDirPath?.let { File(it) }
 
         val peer = AirDropPeer(
             id = peerId,
@@ -117,10 +122,13 @@ class AirDropTransferService : Service() {
             kind = peerKind,
         )
 
-        val filePaths = intent.getStringArrayListExtra(EXTRA_FILE_PATHS)
+        val uris = intent.clipData?.run { List(itemCount) { getItemAt(it).uri } }.orEmpty()
+        val names = intent.getStringArrayListExtra(EXTRA_NAMES).orEmpty()
+        val text = intent.getStringExtra(EXTRA_TEXT)
         val url = intent.getStringExtra(EXTRA_URL)
 
         val displayName = peerName.ifBlank { peerMac ?: peerId }
+        AirDropLiveUpdate.forgetFailure(this)
         startFg("Sending to $displayName\u2026")
 
         // Show Dynamic Island compact pill if overlay permission is granted
@@ -136,19 +144,70 @@ class AirDropTransferService : Service() {
             )
         }
 
+        running++
+        asking++
+        AirDropBleWake.setSendActive(this, true)
+        val radio = AirDropRadio.lease()
         scope.launch {
-            val result = when {
-                filePaths != null -> AirDropController.sendFiles(peer, filePaths)
-                url != null -> AirDropController.sendUrl(peer, url)
-                else -> SendResult(false, "No payload")
+            var result = SendEvent.Done(false, "There was nothing to send.")
+            var answered = false
+            // Once it has our request, the receiver no longer depends on the Bluetooth nudge.
+            fun answered() {
+                if (answered) return
+                answered = true
+                if (--asking == 0) AirDropBleWake.setSendActive(applicationContext, false)
+            }
+            fun show(detail: String, progress: Int) {
+                if (island.hasOverlayPermission()) island.show(
+                    AirDropIslandOverlay.IslandData(
+                        sender = displayName,
+                        stage = AirDropIslandOverlay.Stage.TRANSFER,
+                        detail = detail,
+                        progress = progress,
+                    )
+                )
             }
 
-            // Clean up staging dir now that transfer is complete
-            runCatching { stagingDir?.deleteRecursively() }
-            runCatching { AirDropController.releaseRadio() }
-
-            // Keep the Live Update visible after the service stops so "Sent" can show
-            if (AirDropLiveUpdate.supported) stopForeground(STOP_FOREGROUND_DETACH)
+            val dir = if (url == null) ShareFiles.newDir(applicationContext) else null
+            val files = try {
+                when {
+                    dir == null -> emptyList()
+                    text != null -> ShareFiles.write(text, dir)
+                    else -> ShareFiles.copy(applicationContext, uris, names, dir)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {   // no space left, or not ours to read
+                Log.w(TAG, "can't prepare the files", e)
+                null
+            }
+            val state = radio.state()
+            if (files == null) {
+                result = SendEvent.Done(false, "The files couldn't be read or copied.")
+            } else if (!state.radioRunning) {
+                result = SendEvent.Done(false, state.lastError.ifBlank { "AirDrop isn't available on this phone" })
+            } else if (files.isNotEmpty() || url != null) {
+                var percent = -1
+                AirDropController.send(peer, files, url).collect { event ->
+                    when (event) {
+                        SendEvent.Asking -> show("Waiting for $displayName\u2026", -1)
+                        SendEvent.Accepted -> {
+                            answered()
+                            show("Sending to $displayName\u2026", -1)
+                        }
+                        is SendEvent.Progress -> {
+                            // 100 % is for when it has said so.
+                            val now = if (event.total > 0) (event.bytes * 100 / event.total).toInt().coerceIn(0, 99) else -1
+                            if (now != percent) show("Sending to $displayName\u2026", now)
+                            percent = now
+                        }
+                        is SendEvent.Done -> result = event
+                    }
+                }
+            }
+            answered()
+            radio.close()
+            dir?.let(ShareFiles::delete)
 
             // Update Dynamic Island / Live Update to done/failed
             if (island.hasOverlayPermission()) {
@@ -163,11 +222,16 @@ class AirDropTransferService : Service() {
                     )
                 } else {
                     island.hide()
+                    AirDropLiveUpdate.failed(applicationContext, "Couldn't send to $displayName", result.message)
                 }
             }
 
-            if (!AirDropLiveUpdate.supported || !result.ok) updateNotificationDone(displayName, result)
-            stopSelf(startId)
+            if (!AirDropLiveUpdate.supported) updateNotificationDone(displayName, result)
+            // The Live Update is the service's and goes with it, so that stays until "Sent" has been
+            // seen. Detaching it can bring back what it said before, and it ignores our cancel().
+            else if (result.ok) delay(AirDropIslandOverlay.DONE_MS)
+            // Not stopSelf(startId): that would end the others when the newest is done first.
+            if (--running == 0) stopSelf()
         }
 
         return START_NOT_STICKY
@@ -175,8 +239,8 @@ class AirDropTransferService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (asking > 0) AirDropBleWake.setSendActive(this, false)
         scope.cancel()
-        job.cancel()
     }
 
     // ── Notification helpers ──────────────────────────────────────────────────
@@ -217,7 +281,7 @@ class AirDropTransferService : Service() {
         }
     }
 
-    private fun updateNotificationDone(displayName: String, result: SendResult) {
+    private fun updateNotificationDone(displayName: String, result: SendEvent.Done) {
         if (ContextCompat.checkSelfPermission(
                 this, Manifest.permission.POST_NOTIFICATIONS
             ) != PackageManager.PERMISSION_GRANTED

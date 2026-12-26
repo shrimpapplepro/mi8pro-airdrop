@@ -49,12 +49,21 @@ class AirDropWakeService : Service() {
             return START_NOT_STICKY
         }
 
+        if (intent == null && AirDropController.readCachedState()?.discoverable != true) {
+            // Android brought us back, but AirDrop has been turned off since.
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         val lowPower = intent?.getBooleanExtra(EXTRA_LOW_POWER, true) ?: true
+        running = true
         AirDropBleWake.startInternal(applicationContext, lowPower)
         return START_STICKY
     }
 
     override fun onDestroy() {
+        running = false
         AirDropBleWake.stopInternal()
         super.onDestroy()
     }
@@ -97,16 +106,20 @@ class AirDropWakeService : Service() {
         private const val NOTIF_ID = 4201
         private const val ACTION_STOP = "com.th0rgal.razrairdrop.WAKE_STOP"
         private const val EXTRA_LOW_POWER = "low_power"
+        @Volatile private var running = false
 
         fun sync(context: Context, active: Boolean, lowPower: Boolean) {
             val appCtx = context.applicationContext
-            if (active) {
+            if (active && running) {
+                AirDropBleWake.startInternal(appCtx, lowPower)
+            } else if (active) {
+                // From the background Android refuses this; airdropctl does it then, as root.
                 val intent = Intent(appCtx, AirDropWakeService::class.java)
                     .putExtra(EXTRA_LOW_POWER, lowPower)
                 runCatching {
                     ContextCompat.startForegroundService(appCtx, intent)
                 }.onFailure { e ->
-                    Log.w(TAG, "startForegroundService failed; falling back to direct BLE", e)
+                    Log.w(TAG, "advertising without the service: ${e.message}")
                     AirDropBleWake.startInternal(appCtx, lowPower)
                 }
             } else {

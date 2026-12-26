@@ -1,0 +1,48 @@
+From 240b5226cce995f9f2c184e4ff3956cf87d6c0ba Mon Sep 17 00:00:00 2001
+From: shrimpapplepro <96687059+shrimpapplepro@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:44:45 +0800
+Subject: [PATCH 18/21] AirDrop: report the progress of an upload while its
+ writes wait
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ crates/owly-airdrop/src/driver/sender.rs | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/crates/owly-airdrop/src/driver/sender.rs b/crates/owly-airdrop/src/driver/sender.rs
+index 0c0d399..36f800e 100644
+--- a/crates/owly-airdrop/src/driver/sender.rs
++++ b/crates/owly-airdrop/src/driver/sender.rs
+@@ -44,7 +44,7 @@ const UPLOAD_AHEAD: usize = 8;
+ /// network it joins.
+ #[cfg(target_os = "linux")]
+ const SEND_BUFFER: nix::libc::c_int = 8 << 20;
+-/// How often to look how far the receiver is, once all of it is written.
++/// How often to look how far the receiver is while there's nothing to write.
+ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+ 
+ /// What to send.
+@@ -369,7 +369,19 @@ async fn upload<S: AsyncWriteExt + Unpin>(
+     while let Some(next) = ready.recv().await {
+         let (chunk, sent) = std::mem::replace(&mut last, next);
+         if !chunk.is_empty() {
+-            write(stream, &chunk).await.map_err(UploadError::Receiver)?;
++            {
++                // The way can be full for a while, and what's on it arrives
++                // meanwhile.
++                let mut writing = std::pin::pin!(write(stream, &chunk));
++                loop {
++                    tokio::select! {
++                        result = &mut writing => break result.map_err(UploadError::Receiver)?,
++                        () = tokio::time::sleep(PROGRESS_EVERY) => {
++                            written.report(way.unacknowledged(), events);
++                        }
++                    }
++                }
++            }
+             written.body += chunk.len() as u64;
+             written.files = sent;
+             written.report(way.unacknowledged(), events);
+-- 
+2.50.1 (Apple Git-155)
+

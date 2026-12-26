@@ -1,0 +1,459 @@
+From 45641fc5aed387553b7848416a1c61791d6ceda5 Mon Sep 17 00:00:00 2001
+From: shrimpapplepro <96687059+shrimpapplepro@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:14:11 +0800
+Subject: [PATCH 21/21] CLI: keep a peer's radio on our channel while we wait
+ for it
+
+With nothing to do, a Mac's radio visits the AWDL channel only every
+second or two, and a connection's first packet waits for such a visit, as
+does the answer. An empty datagram every 100 ms keeps it coming by. It's
+sent to devices that are being looked for, found or sent to, and to a
+sender whose request is still open.
+
+Measured on a Mi 8 Pro with a Mac:
+- found after 2.0 s before, 1.0 s now (median; worst 4.1 and 2.9 s)
+- from starting a send to being asked: 1.4 and 0.3 s (worst 7.0 and 0.8 s)
+- from accepting a small file until it's there: 0.2-5.0 and 0.2-0.9 s
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ crates/owly-cli/src/airdrop.rs |  63 +++++++++++++++-----
+ crates/owly-cli/src/awake.rs   | 104 +++++++++++++++++++++++++++++++++
+ crates/owly-cli/src/json.rs    |  41 +++++++++++--
+ crates/owly-cli/src/main.rs    |   1 +
+ 4 files changed, 189 insertions(+), 20 deletions(-)
+ create mode 100644 crates/owly-cli/src/awake.rs
+
+diff --git a/crates/owly-cli/src/airdrop.rs b/crates/owly-cli/src/airdrop.rs
+index 0464d3c..62539a9 100644
+--- a/crates/owly-cli/src/airdrop.rs
++++ b/crates/owly-cli/src/airdrop.rs
+@@ -31,6 +31,7 @@ use owly_radio::radio::Announce;
+ use owlyd::api::{self, LinkInfo, RadioProxy};
+ use tokio::io::AsyncBufReadExt;
+ 
++use crate::awake::Awake;
+ use crate::bluez::{BluezAdvertiser, Registration};
+ use crate::json::{self, Event as JsonEvent, SendEvent};
+ 
+@@ -188,8 +189,12 @@ pub async fn browse(bus: Option<&str>, args: BrowseArgs) -> Result<ExitCode, Str
+             .ok();
+         let seen = std::cell::RefCell::new(std::collections::HashSet::new());
+         let output_error = std::cell::RefCell::new(None);
++        // Whoever is found is likely to be sent something soon.
++        let awake = Awake::default();
++        let kept = std::cell::RefCell::new(Vec::new());
+         let show = |r: &Listed| {
+             if seen.borrow_mut().insert(r.addr) {
++                kept.borrow_mut().push(awake.keep(*r.addr.ip()));
+                 if args.json {
+                     if let Err(e) = json::write_event(&mut io::stdout(), &r.event()) {
+                         *output_error.borrow_mut() = Some(e);
+@@ -202,10 +207,12 @@ pub async fn browse(bus: Option<&str>, args: BrowseArgs) -> Result<ExitCode, Str
+         };
+         let by_peers = async {
+             if let Some(lease) = &lease {
+-                discover_peers(&iface, &sender, lease, deadline, |r| show(&r)).await;
++                discover_peers(&iface, &sender, lease, &awake, deadline, |r| show(&r)).await;
+             }
+         };
+-        let (by_mdns, ()) = tokio::join!(browse_receivers(&iface, &sender, limit, show), by_peers);
++        let browsing =
++            async { tokio::join!(browse_receivers(&iface, &sender, limit, show), by_peers) };
++        let (by_mdns, ()) = awake.during(iface.index, browsing).await;
+         if let Some(error) = output_error.into_inner() {
+             return Err(error);
+         }
+@@ -239,9 +246,23 @@ pub async fn send(bus: Option<&str>, args: SendArgs) -> Result<ExitCode, String>
+ }
+ 
+ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
++    let (iface, name) = args.on.resolve()?;
++    let awake = Awake::default();
++    awake
++        .during(iface.index, send_on(bus, args, &iface, name, &awake))
++        .await
++}
++
++async fn send_on(
++    bus: Option<&str>,
++    args: SendArgs,
++    iface: &Interface,
++    name: String,
++    awake: &Awake,
++) -> io::Result<ExitCode> {
+     let SendArgs {
+         json,
+-        on,
++        on: _,
+         to,
+         mac,
+         url,
+@@ -249,7 +270,6 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+         no_ble,
+         files,
+     } = args;
+-    let (iface, name) = on.resolve()?;
+     let payload = match (url.is_empty(), files.is_empty()) {
+         (false, true) => Payload::Urls(url),
+         (true, false) => Payload::Files(
+@@ -262,9 +282,12 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+     };
+     let _advert = advertise(no_ble).await;
+     let sender = Sender::new(sender::Config::new(name, random_service_id()?))?;
++    // Until it has the last byte and has said so
++    let _kept;
+     let target = match mac {
+         Some(mac) => {
+             let peer_ip = parse_mac(&mac)?.link_local();
++            _kept = awake.keep(peer_ip);
+             let (addr, receiver) =
+                 knock_ports(&sender, peer_ip, iface.index, Duration::from_secs(seconds))
+                     .await?
+@@ -288,14 +311,17 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+                 Some(to) => eprintln!("looking for {to:?} for {seconds} s..."),
+                 None => eprintln!("looking for a receiver for {seconds} s..."),
+             }
+-            find_receiver(
+-                &iface,
++            let found = find_receiver(
++                iface,
+                 &sender,
+                 lease.as_ref(),
++                awake,
+                 to.as_deref(),
+                 Duration::from_secs(seconds),
+             )
+-            .await?
++            .await?;
++            _kept = awake.keep(*found.addr.ip());
++            found
+         }
+     };
+     eprintln!("sending to {:?} at {}", target.name, target.addr);
+@@ -634,6 +660,7 @@ async fn find_receiver(
+     iface: &Interface,
+     sender: &Sender,
+     lease: Option<&Lease>,
++    awake: &Awake,
+     to: Option<&str>,
+     limit: Duration,
+ ) -> io::Result<Listed> {
+@@ -656,7 +683,7 @@ async fn find_receiver(
+     let Some(lease) = lease else {
+         return by_mdns.await;
+     };
+-    let by_peers = knock_peers(iface, sender, lease, to, deadline);
++    let by_peers = knock_peers(iface, sender, lease, awake, to, deadline);
+     tokio::pin!(by_mdns, by_peers);
+     let (mut mdns_done, mut peers_failed) = (false, None);
+     loop {
+@@ -690,12 +717,13 @@ async fn knock_peers(
+     iface: &Interface,
+     sender: &Sender,
+     lease: &Lease,
++    awake: &Awake,
+     to: Option<&str>,
+     deadline: tokio::time::Instant,
+ ) -> io::Result<Listed> {
+     let mut found = None;
+     let mut others = BTreeSet::new();
+-    discover_peers(iface, sender, lease, deadline, |r| {
++    discover_peers(iface, sender, lease, awake, deadline, |r| {
+         if to.is_none_or(|t| same_name(t, &r.name) || t == r.instance) {
+             found = Some(r);
+             return true;
+@@ -714,6 +742,7 @@ async fn discover_peers(
+     iface: &Interface,
+     sender: &Sender,
+     lease: &Lease,
++    awake: &Awake,
+     deadline: tokio::time::Instant,
+     mut on_listed: impl FnMut(Listed) -> bool,
+ ) {
+@@ -727,7 +756,10 @@ async fn discover_peers(
+                 for mac in lease.peers().await {
+                     if known.insert(mac) {
+                         eprintln!("trying AWDL peer {mac}");
+-                        knocking.push(knock_listed(sender, mac, iface.index));
++                        knocking.push(async move {
++                            let _kept = awake.keep(mac.link_local());
++                            knock_listed(sender, mac, iface.index).await
++                        });
+                     }
+                 }
+             }
+@@ -898,14 +930,15 @@ async fn run_receiver(
+ 
+     let input = tokio::io::BufReader::new(tokio::io::stdin());
+     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+-    let serve = async {
++    let awake = Awake::default();
++    let serve = awake.during(iface.index, async {
+         if args.json {
+-            json::receive(events, accept, ask_timeout, input, io::stdout()).await
++            json::receive(events, accept, ask_timeout, &awake, input, io::stdout()).await
+         } else {
+-            prompt(events, accept, ask_timeout, input).await;
++            prompt(events, accept, ask_timeout, &awake, input).await;
+             Ok(())
+         }
+-    };
++    });
+     let result = tokio::select! {
+         result = serve => result,
+         () = announce_to_new_peers(registration.as_ref()) => Ok(()),
+@@ -948,6 +981,7 @@ async fn prompt(
+     mut events: tokio::sync::mpsc::Receiver<ReceiverEvent>,
+     accept: bool,
+     ask_timeout: Duration,
++    awake: &Awake,
+     input: impl tokio::io::AsyncBufRead + Unpin,
+ ) {
+     let mut input = input.lines();
+@@ -981,6 +1015,7 @@ async fn prompt(
+                     request.accept();
+                     continue;
+                 }
++                let _kept = awake.keep(*request.peer.ip());
+                 eprint!("accept? [y/N] ");
+                 // ASK-2: the receiver declines by itself after that long.
+                 match tokio::time::timeout(ask_timeout, input.next_line()).await {
+diff --git a/crates/owly-cli/src/awake.rs b/crates/owly-cli/src/awake.rs
+new file mode 100644
+index 0000000..a0c0ae8
+--- /dev/null
++++ b/crates/owly-cli/src/awake.rs
+@@ -0,0 +1,104 @@
++//! Keeping a peer's radio on our channel.
++//!
++//! With nothing to do, a Mac's radio visits the AWDL channel only every second
++//! or two. A connection's first packet waits for such a visit, and so does the
++//! answer: a `/Discover` took up to 6 s. With a packet every 100 ms the radio
++//! keeps coming by, and the slowest of 40 took 1.3 s. Every 500 ms wasn't
++//! enough.
++
++use std::net::{Ipv6Addr, SocketAddrV6};
++use std::sync::{Mutex, MutexGuard, PoisonError};
++use std::time::Duration;
++
++use tokio::net::UdpSocket;
++use tokio::time::MissedTickBehavior;
++
++const EVERY: Duration = Duration::from_millis(100);
++/// "Discard", which nobody listens on.
++const PORT: u16 = 9;
++
++/// The peers we're waiting for, or soon will be.
++#[derive(Default)]
++pub struct Awake(Mutex<Vec<Ipv6Addr>>);
++
++/// Drop it to leave the peer alone again.
++pub struct Kept<'a>(&'a Awake, Ipv6Addr);
++
++impl Awake {
++    pub fn keep(&self, peer: Ipv6Addr) -> Kept<'_> {
++        self.peers().push(peer);
++        Kept(self, peer)
++    }
++
++    fn peers(&self) -> MutexGuard<'_, Vec<Ipv6Addr>> {
++        self.0.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// Runs `work`, and meanwhile sends each peer an empty datagram ten times a
++    /// second.
++    pub async fn during<T>(&self, scope_id: u32, work: impl Future<Output = T>) -> T {
++        tokio::pin!(work);
++        let error = tokio::select! {
++            result = &mut work => return result,
++            error = self.remind(scope_id) => error,
++        };
++        eprintln!("not keeping peers awake: {error}");
++        work.await
++    }
++
++    async fn remind(&self, scope_id: u32) -> std::io::Error {
++        let socket = match UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await {
++            Ok(socket) => socket,
++            Err(e) => return e,
++        };
++        let mut tick = tokio::time::interval(EVERY);
++        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
++        loop {
++            tick.tick().await;
++            for peer in self.peers().iter() {
++                // One that doesn't go out isn't missed.
++                let _ = socket.try_send_to(&[], SocketAddrV6::new(*peer, PORT, 0, scope_id).into());
++            }
++        }
++    }
++}
++
++impl Drop for Kept<'_> {
++    fn drop(&mut self) {
++        let mut peers = self.0.peers();
++        if let Some(i) = peers.iter().position(|p| *p == self.1) {
++            peers.swap_remove(i);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_peer_is_kept_as_long_as_anyone_needs_it() {
++        let awake = Awake::default();
++        let (a, b) = ("fe80::a".parse().unwrap(), "fe80::b".parse().unwrap());
++        let first = awake.keep(a);
++        let second = awake.keep(a);
++        let other = awake.keep(b);
++        drop(first);
++        assert_eq!(*awake.peers(), [b, a]);
++        drop(second);
++        assert_eq!(*awake.peers(), [b]);
++        drop(other);
++        assert!(awake.peers().is_empty());
++    }
++
++    #[tokio::test]
++    async fn work_goes_on_whether_or_not_anyone_is_kept_awake() {
++        let awake = Awake::default();
++        let _kept = awake.keep(Ipv6Addr::LOCALHOST);
++        let work = async {
++            tokio::time::sleep(EVERY * 3).await;
++            7
++        };
++        assert_eq!(awake.during(0, work).await, 7);
++    }
++}
+diff --git a/crates/owly-cli/src/json.rs b/crates/owly-cli/src/json.rs
+index aedef85..20f9be3 100644
+--- a/crates/owly-cli/src/json.rs
++++ b/crates/owly-cli/src/json.rs
+@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
+ use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+ use tokio::sync::mpsc;
+ 
++use crate::awake::{Awake, Kept};
++
+ #[derive(Debug, Serialize)]
+ #[serde(tag = "event", rename_all = "snake_case")]
+ pub enum Event {
+@@ -96,15 +98,18 @@ struct Decision {
+ /// Keeping input/output injectable lets tests exercise the actual pipe loop.
+ /// With `accept`, each request is accepted once it's reported, and the input
+ /// isn't read, so a caller that closes it doesn't stop the receiver.
+-/// `timeout` is how long the receiver holds a request open.
++/// `timeout` is how long the receiver holds a request open. A sender is kept
++/// `awake` from its request until something arrives, or it's over.
+ pub async fn receive(
+     mut events: mpsc::Receiver<ReceiverEvent>,
+     accept: bool,
+     timeout: Duration,
++    awake: &Awake,
+     input: impl AsyncBufRead + Unpin,
+     mut output: impl Write,
+ ) -> io::Result<()> {
+     let mut pending: HashMap<u64, Request> = HashMap::new();
++    let mut kept: HashMap<u64, Kept> = HashMap::new();
+     let mut lines = input.lines();
+     write_event(&mut output, &Event::Ready)?;
+     loop {
+@@ -114,7 +119,12 @@ pub async fn receive(
+                 match serde_json::from_str::<Decision>(&line) {
+                     Ok(answer) => {
+                         if let Some(request) = pending.remove(&answer.id) {
+-                            if answer.accept { request.accept(); } else { request.decline(); }
++                            if answer.accept {
++                                request.accept();
++                            } else {
++                                kept.remove(&answer.id);
++                                request.decline();
++                            }
+                         }
+                     }
+                     Err(error) => eprintln!("invalid decision: {error}"),
+@@ -140,6 +150,7 @@ pub async fn receive(
+                             bytes,
+                             timeout: timeout.as_secs(),
+                         };
++                        kept.insert(request.id, awake.keep(*request.peer.ip()));
+                         pending.insert(request.id, request);
+                         event
+                     }
+@@ -161,6 +172,14 @@ pub async fn receive(
+                         Event::Failed { id, reason }
+                     }
+                 };
++                if let Event::Withdrawn { id }
++                | Event::Progress { id, .. }
++                | Event::Received { id, .. }
++                | Event::Urls { id, .. }
++                | Event::Failed { id, .. } = &event
++                {
++                    kept.remove(id);
++                }
+                 write_event(&mut output, &event)?;
+                 if accept {
+                     for (_, request) in pending.drain() {
+@@ -296,9 +315,17 @@ mod tests {
+         drop(tx);
+         let (_keep_input_open, input) = tokio::io::duplex(256);
+         let mut bytes = Vec::new();
+-        receive(rx, false, TIMEOUT, BufReader::new(input), &mut bytes)
+-            .await
+-            .unwrap();
++        let awake = Awake::default();
++        receive(
++            rx,
++            false,
++            TIMEOUT,
++            &awake,
++            BufReader::new(input),
++            &mut bytes,
++        )
++        .await
++        .unwrap();
+         let values: Vec<serde_json::Value> = String::from_utf8(bytes)
+             .unwrap()
+             .lines()
+@@ -323,7 +350,7 @@ mod tests {
+         let mut output = Vec::new();
+         tokio::time::timeout(
+             Duration::from_secs(1),
+-            receive(rx, false, TIMEOUT, &b""[..], &mut output),
++            receive(rx, false, TIMEOUT, &Awake::default(), &b""[..], &mut output),
+         )
+         .await
+         .unwrap()
+@@ -381,10 +408,12 @@ mod tests {
+         tx.send(ReceiverEvent::Request(request)).await.unwrap();
+         let (mut input, reader) = tokio::io::duplex(1024);
+         let (lines, mut output) = mpsc::unbounded_channel();
++        let awake: &Awake = Box::leak(Box::default());
+         let frontend = tokio::spawn(receive(
+             rx,
+             action == "auto",
+             TIMEOUT,
++            awake,
+             BufReader::new(reader),
+             Lines(lines, Vec::new()),
+         ));
+diff --git a/crates/owly-cli/src/main.rs b/crates/owly-cli/src/main.rs
+index 73243af..c49da79 100644
+--- a/crates/owly-cli/src/main.rs
++++ b/crates/owly-cli/src/main.rs
+@@ -16,6 +16,7 @@
+ //!   the monitor interface of the session that's up. Takes root.
+ 
+ mod airdrop;
++mod awake;
+ mod bluez;
+ mod capture;
+ mod doctor;
+-- 
+2.50.1 (Apple Git-155)
+

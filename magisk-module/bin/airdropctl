@@ -1,799 +1,794 @@
 #!/system/bin/sh
-# Control CLI for Xiaomi Mi 8 Pro Native AirDrop (AWDL "AirDrop mode" + owly).
-# Mi 8 port: WCN3990 has no monitor+STA concurrency, so AirDrop mode puts the
-# driver in global monitor mode (con_mode=4) with an NDI "awdlmon0" for TX/RX
-# on ch149; normal Wi-Fi is restored when AirDrop turns off.
-# Compatible with Android mksh / Toybox POSIX sh.
-# Never modifies /vendor, /vendor_dlkm, or /boot.
+# AirDrop on the Xiaomi Mi 8 Pro: control script.
+#
+# The WCN3990 radio can't do Wi-Fi and Apple's AWDL at once, so there is an
+# "AirDrop mode": normal Wi-Fi goes off, the driver goes into monitor mode with
+# a NAN data interface (awdlmon0) beside it, and Owly speaks AWDL through that
+# and gives us awdl0. Leaving the mode puts Wi-Fi back.
+#
+# The radio is up while receiving is on, or while something holds it (hold,
+# browse, send). Otherwise nothing of this runs.
+#
+# For Android's mksh. It starts as few processes as it can: each costs 20 ms.
+# It never changes /vendor, /vendor_dlkm or /boot.
 
 set -u
+umask 022
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-MODDIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+case $0 in /*) SELF=$0 ;; *) SELF=$PWD/$0 ;; esac
+BIN=${SELF%/*}
+LIB=${BIN%/*}/lib
+RUN=/data/local/tmp/awdl
+CFG=/data/adb/razr-airdrop
+P=/sys/module/wlan/parameters
+TX=/sys/module/mi8_awdl_tx/parameters
+APP=com.th0rgal.razrairdrop
+STATE=$RUN/state.json
+OWLY=$BIN/owly
 
-RUN_DIR="/data/local/tmp/awdl"
-CFG_DIR="/data/adb/razr-airdrop"
-if [ ! -d /data/adb ] || ! mkdir -p "$CFG_DIR" 2>/dev/null; then
-  CFG_DIR="$RUN_DIR/config"
-  mkdir -p "$CFG_DIR"
-fi
-mkdir -p "$RUN_DIR" "$CFG_DIR/home" "$CFG_DIR/state"
-chmod 0755 "$RUN_DIR" 2>/dev/null || true
+# Receiving turns itself off after this long without a transfer.
+IDLE_SECS=600
+# How long a request waits for an answer. Apple's senders give up after 45 s.
+ASK_SECS=40
 
-CFG_FILE="$CFG_DIR/config.env"
-PARAMS="/sys/module/wlan/parameters"
-PEERS_FILE="$RUN_DIR/peers.txt"
-STATE_FILE="$RUN_DIR/state.json"
-PENDING_FILE="$RUN_DIR/pending.txt"
-LAST_ERR_FILE="$RUN_DIR/last_error.txt"
-EPHEMERAL_FLAG="$RUN_DIR/ephemeral_radio"
-PEER_NAMES_FILE="$RUN_DIR/peer_names.tsv"
+[ -d "$RUN/holds" ] || mkdir -p "$RUN/holds" "$CFG/home" "$CFG/state"
+export HOME=$CFG/home XDG_STATE_HOME=$CFG/state
 
-KO_PATH="${KO_PATH:-$MODDIR/qca_cld3_peach_v2-awdl.ko}"
-[ -f "$KO_PATH" ] || KO_PATH="/data/local/tmp/awdl/qca_cld3_peach_v2-awdl.ko"
+# --- small things -----------------------------------------------------------
 
-OWLY_BIN="${OWLY_BIN:-$MODDIR/bin/owly}"
-[ -x "$OWLY_BIN" ] || OWLY_BIN="/data/local/tmp/awdl/owly-aarch64-musl"
+now() { IFS='. ' read -r NOW _ < /proc/uptime; }
 
-# Defaults
-DEVICE_NAME="Mi 8 Pro"
-DOWNLOAD_DIR="/sdcard/Download/AirDrop"
-RECEIVE_MODE="off"
-PREFERRED_MODE="ask"
-AWDL_CHANNEL="149"
-AWDL_FREQ="5745"
-AWDL_MAC="02:17:f2:60:00:02"
-AUTO_START="0"
+error() { print -r -- "$1" > "$RUN/last_error.txt"; print -r -- "$1" >&2; }
 
-normalize_channel() {
-  case "$AWDL_CHANNEL" in
-    6)   AWDL_FREQ="2437" ;;
-    44)  AWDL_FREQ="5220" ;;
-    149) AWDL_FREQ="5745" ;;
-    *)   AWDL_CHANNEL="6"; AWDL_FREQ="2437" ;;
-  esac
+# R = $1 as the inside of a JSON string
+json() {
+  R=${1//\\/\\\\}
+  R=${R//\"/\\\"}
+  R=${R//[[:cntrl:]]/ }
 }
+
+# R = the first line of a file, or nothing
+line() { R=; [ -r "$1" ] && IFS= read -r R < "$1"; }
+
+# Is the process whose ID is in file $1 running, and is it $2? R = its ID.
+alive() {
+  typeset name=
+  line "$1"
+  [ -n "$R" ] && [ -r "/proc/$R/comm" ] || return 1
+  read -r name 2>/dev/null < "/proc/$R/comm"
+  [ "$name" = "$2" ]
+}
+
+# Ends the process in file $1, called $2, and waits for it.
+end() {
+  typeset p i=0
+  if alive "$1" "$2"; then
+    p=$R
+    kill "$p" 2>/dev/null
+    while [ -d "/proc/$p" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i + 1)); done
+    [ -d "/proc/$p" ] && kill -9 "$p" 2>/dev/null
+  fi
+  rm -f "$1"
+}
+
+# A process of its own, which doesn't end with us
+detached() { setsid nohup "$SELF" "$@" > /dev/null 2>&1 < /dev/null & }
+
+wifi() { cmd wifi "$@" 2> /dev/null; }
+
+# --- settings ---------------------------------------------------------------
 
 load_config() {
-  if [ -f "$CFG_FILE" ]; then
-    # shellcheck disable=SC1090
-    . "$CFG_FILE"
-  fi
-  normalize_channel
-}
-
-shell_quote() {
-  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+  DEVICE_NAME="Mi 8 Pro"
+  DOWNLOAD_DIR=/sdcard/Download/AirDrop
+  RECEIVE_MODE=off
+  PREFERRED_MODE=ask
+  AWDL_CHANNEL=149
+  AUTO_START=0
+  [ -f "$CFG/config.env" ] && . "$CFG/config.env"
+  case $AWDL_CHANNEL in
+    6) AWDL_FREQ=2437 ;;
+    44) AWDL_FREQ=5220 ;;
+    *) AWDL_CHANNEL=149; AWDL_FREQ=5745 ;;
+  esac
+  case $PREFERRED_MODE in ask|auto) ;; *) PREFERRED_MODE=ask ;; esac
 }
 
 save_config() {
-  tmp="$CFG_FILE.tmp.$$"
   {
-    printf 'DEVICE_NAME=%s\n' "$(shell_quote "$DEVICE_NAME")"
-    printf 'DOWNLOAD_DIR=%s\n' "$(shell_quote "$DOWNLOAD_DIR")"
-    printf 'RECEIVE_MODE=%s\n' "$(shell_quote "$RECEIVE_MODE")"
-    printf 'PREFERRED_MODE=%s\n' "$(shell_quote "$PREFERRED_MODE")"
-    printf 'AWDL_CHANNEL=%s\n' "$(shell_quote "$AWDL_CHANNEL")"
-    printf 'AWDL_FREQ=%s\n' "$(shell_quote "$AWDL_FREQ")"
-    printf 'AWDL_MAC=%s\n' "$(shell_quote "$AWDL_MAC")"
-    printf 'AUTO_START=%s\n' "$(shell_quote "$AUTO_START")"
-  } > "$tmp"
-  mv -f "$tmp" "$CFG_FILE"
-  chmod 0644 "$CFG_FILE" 2>/dev/null || true
+    print -r -- "DEVICE_NAME=${DEVICE_NAME@Q}"
+    print -r -- "DOWNLOAD_DIR=${DOWNLOAD_DIR@Q}"
+    echo "RECEIVE_MODE=$RECEIVE_MODE"
+    echo "PREFERRED_MODE=$PREFERRED_MODE"
+    echo "AWDL_CHANNEL=$AWDL_CHANNEL"
+    echo "AUTO_START=$AUTO_START"
+  } > "$CFG/config.env.new" && mv -f "$CFG/config.env.new" "$CFG/config.env"
 }
 
-json_escape() {
-  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n\r\t' '   '
+# One at a time for whatever changes the radio, the receiver or the settings.
+# mksh keeps descriptor 9 to itself, so nothing started meanwhile keeps the
+# lock; background subshells would, and there are none.
+lock() {
+  exec 9> "$RUN/lock"
+  timeout 60 flock 0 <&9 || { echo "AirDrop is busy" >&2; exit 1; }
+  load_config
 }
+unlock() { exec 9>&-; }
 
-set_error() {
-  printf '%s\n' "$1" > "$LAST_ERR_FILE"
-  chmod 0644 "$LAST_ERR_FILE" 2>/dev/null || true
-}
+# --- what the app shows -----------------------------------------------------
 
-clear_error() {
-  rm -f "$LAST_ERR_FILE"
-}
-
-read_pid() {
-  if [ -f "$1" ]; then
-    p="$(cat "$1" 2>/dev/null | tr -cd '0-9')"
-    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
-      printf '%s' "$p"
-      return 0
+write_state() {
+  typeset loaded=false radio=false rx=false auto=false link= err mac= macs= m name dir pending
+  [ "$AUTO_START" = 1 ] && auto=true
+  [ -e $P/awdl_status ] && loaded=true
+  if radio_ok; then
+    radio=true
+    line $P/awdl_mac; mac=$R
+    line "$RUN/link"; link=$R
+    if [ -r "$RUN/peers.txt" ]; then
+      while read -r m; do
+        [ -n "$m" ] && macs="$macs${macs:+,}{\"mac\":\"$m\"}"
+      done < "$RUN/peers.txt"
     fi
+    [ -f "$RUN/ready" ] && alive "$RUN/receive.pid" owly && rx=true
   fi
+  line "$RUN/last_error.txt"; json "$R"; err=$R
+  json "$DEVICE_NAME"; name=$R
+  json "$DOWNLOAD_DIR"; dir=$R
+  line "$RUN/pending"; pending=${R:-null}
+  # mksh's own print: printf is a program here
+  {
+    print -rn -- "{\"driver_loaded\":$loaded,\"standalone_running\":$radio,\"receive_running\":$rx,\"discoverable\":$rx"
+    print -rn -- ",\"mode\":\"$RECEIVE_MODE\",\"preferred_mode\":\"$PREFERRED_MODE\",\"device_name\":\"$name\""
+    print -rn -- ",\"download_dir\":\"$dir\",\"channel\":$AWDL_CHANNEL,\"freq\":$AWDL_FREQ,\"mac\":\"$mac\""
+    print -rn -- ",\"link\":\"$link\",\"auto_start\":$auto,\"last_error\":\"$err\",\"peers\":[$macs]"
+    print -r -- ",\"pending\":$pending}"
+  } > "$STATE.$$" && mv -f "$STATE.$$" "$STATE"
+}
+
+broadcast() {
+  # include-background | include-stopped-packages | foreground
+  cmd activity broadcast --async -n $APP/.AirDropBroadcastReceiver -f 0x11000020 "$@" > /dev/null 2>&1
+}
+changed() { broadcast -a $APP.ACTION_STATE_CHANGED; }
+
+# The app advertises over Bluetooth while we receive. That takes a service,
+# which Android doesn't let it start from the background.
+advertise() {
+  cmd activity start-foreground-service -n $APP/.AirDropWakeService --ez low_power true > /dev/null 2>&1
+}
+
+# --- the radio --------------------------------------------------------------
+
+# AirDrop mode is on and works. Turning Wi-Fi on by hand takes wlan0 down.
+radio_ok() {
+  alive "$RUN/standalone.pid" owly || return 1
+  line $P/con_mode; [ "$R" = 4 ] || return 1
+  line /sys/class/net/wlan0/flags; [ $((${R:-0} & 1)) = 1 ] && [ -d /sys/class/net/awdl0 ]
+}
+
+# Anything left of AirDrop mode, working or not
+radio_any() {
+  line $P/con_mode
+  [ "$R" = 4 ] || alive "$RUN/standalone.pid" owly
+}
+
+# 80 MHz, two streams and frames of 7900 bytes, given our kernel modules
+wide() {
+  [ $AWDL_CHANNEL -gt 14 ] || return 1
+  [ -d /sys/module/mi8_awdl_tx ] || "$BIN/mi8radio" load "$LIB/mi8_awdl_tx.ko" || return 1
+  "$BIN/mi8radio" width wlan0 $AWDL_CHANNEL 80
+}
+
+# After some restarts the firmware takes every frame and sends none, until the
+# mode is entered anew. Owly sends some 40 a second.
+frames_go_out() {
+  typeset i=0 k a b _
+  [ -r $TX/stats ] || return 0
+  while [ $i -lt 40 ]; do
+    a=0:0 b=1:0
+    while read -r k a b _; do [ "$k" = others ] && break; done < $TX/stats
+    [ "${a#0:}" -gt 0 ] && return 0
+    [ "${b#1:}" -ge 8 ] && return 1
+    sleep 0.05
+    i=$((i + 1))
+  done
   return 1
-}
-
-stop_pidfile() {
-  pf="$1"
-  if p="$(read_pid "$pf")"; then
-    kill "$p" 2>/dev/null || true
-    i=0
-    while kill -0 "$p" 2>/dev/null && [ "$i" -lt 20 ]; do
-      sleep 0.1 2>/dev/null || sleep 1
-      i=$((i + 1))
-    done
-    kill -9 "$p" 2>/dev/null || true
-  fi
-  rm -f "$pf"
-}
-
-is_driver_loaded() {
-  [ -e "$PARAMS/awdl_enable" ]
-}
-
-is_awdl_enabled() {
-  [ -r "$PARAMS/awdl_status" ] && grep -q 'enabled=1' "$PARAMS/awdl_status" 2>/dev/null
-}
-
-is_softap_active() {
-  if [ -d /sys/class/net/wlan2 ]; then
-    if ip link show dev wlan2 2>/dev/null | grep -qE '[<,]UP[,>]'; then
-      return 0
-    fi
-    if [ -r /sys/class/net/wlan2/operstate ] && [ "$(cat /sys/class/net/wlan2/operstate 2>/dev/null)" = "up" ]; then
-      return 0
-    fi
-  fi
-  if pidof hostapd >/dev/null 2>&1 || pgrep -x hostapd >/dev/null 2>&1; then
-    return 0
-  fi
-  return 1
-}
-
-notify_app_state() {
-  am broadcast -a com.th0rgal.razrairdrop.ACTION_STATE_CHANGED -p com.th0rgal.razrairdrop >/dev/null 2>&1 || true
-}
-
-cmd_load() {
-  if is_driver_loaded; then echo "Mi 8 AWDL kernel active"; clear_error; return 0; fi
-  set_error "This kernel has no AWDL support (boot the Mi 8 AWDL kernel)"
-  return 1
-}
-
-setup_port8770_redirect() {
-  # Remove any stale 8770->8771 REDIRECT rule (IPv6 REDIRECT rewrites dst to ::1,
-  # blackholing link-local :8770 instead of returning ECONNREFUSED for :8771 fallback;
-  # both iOS and omdrop dial the mDNS-advertised port 8771 directly).
-  ip6tables -t nat -D PREROUTING -i awdl0 -p tcp --dport 8770 -j REDIRECT --to-ports 8771 2>/dev/null || true
-}
-
-cleanup_port8770_redirect() {
-  ip6tables -t nat -D PREROUTING -i awdl0 -p tcp --dport 8770 -j REDIRECT --to-ports 8771 2>/dev/null || true
-}
-
-mi8_enter_monitor() {
-  [ "$(cat "$PARAMS/con_mode" 2>/dev/null)" = "4" ] && return 0
-  cmd wifi set-wifi-enabled disabled >/dev/null 2>&1 || svc wifi disable >/dev/null 2>&1 || true
-  sleep 3
-  echo 4 > "$PARAMS/con_mode" || { set_error "Failed switching Wi-Fi driver to AirDrop mode"; return 1; }
-  sleep 2
-  ip link set wlan0 up 2>/dev/null || true
-  sleep 1
-  touch "$RUN_DIR/mi8_wifi_was_on"
-  return 0
-}
-
-mi8_exit_monitor() {
-  pkill -f "owly standalone" 2>/dev/null || true
-  rm -f "$RUN_DIR/standalone.pid"
-  [ "$(cat "$PARAMS/con_mode" 2>/dev/null)" = "4" ] || return 0
-  ip link set awdlmon0 down 2>/dev/null || true
-  echo 0 > "$PARAMS/con_mode" 2>/dev/null || true
-  sleep 2
-  if [ -f "$RUN_DIR/mi8_wifi_was_on" ]; then
-    rm -f "$RUN_DIR/mi8_wifi_was_on"
-    cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || svc wifi enable >/dev/null 2>&1 || true
-  fi
 }
 
 radio_up() {
-  normalize_channel
+  radio_ok && return 0
+  radio_any && radio_off
 
-  if ! is_awdl_enabled && is_softap_active; then
-    set_error "Wi-Fi Hotspot is active — turn off Hotspot to use AirDrop"
+  if [ ! -e $P/awdlp_ndi ]; then
+    error "This kernel can't do AirDrop. Boot the Mi 8 AWDL kernel."
     return 1
   fi
-
-  if ! is_driver_loaded; then
-    cmd_load || return 1
+  if pidof hostapd > /dev/null; then
+    error "The Wi-Fi hotspot is on. Turn it off to use AirDrop."
+    return 1
   fi
+  radio_try && return 0
+  radio_off
+  echo "AirDrop mode didn't start; once more" >&2
+  radio_try && return 0
+  radio_down
+  error "The Wi-Fi radio didn't start AirDrop mode."
+  return 1
+}
 
-  mi8_enter_monitor || return 1
+radio_try() {
+  typeset i=0 vdev mac iface r
+  # On battery the phone would fall asleep in the middle of this.
+  echo airdrop > /sys/power/wake_lock 2>/dev/null
 
-  if ! is_awdl_enabled; then
-    echo "$AWDL_FREQ" > "$PARAMS/awdl_freq" || { set_error "Failed writing awdl_freq"; return 1; }
-    echo "$AWDL_MAC" > "$PARAMS/awdl_mac" || { set_error "Failed writing awdl_mac"; return 1; }
-    # PHY / A-MSDU / queue tuning before awdl_enable=1.
-    #
-    # awdl_phy=3 (VHT) + awdl_mcs=7 + awdl_nss=1:
-    #   Forces WCN7851 to use 20 MHz VHT MCS-7 (65 Mbps) instead of the
-    #   default OFDM 6 Mbps legacy rate.  MCS-9 (87.8 Mbps) requires a clean
-    #   RF path; MCS-7 (65 Mbps) is the highest MCS that remains reliable at
-    #   the typically short AirDrop range.  awdl_nss=2 would require both the
-    #   WCN7851 AND the m2air Broadcom chip to both ack MIMO — unsafe to force
-    #   unilaterally; keep nss=1.  Parameter is best-effort (ignored if the
-    #   driver build did not expose it).
-    #
-    # awdl_amsdu=1 (single-subframe A-MSDU wrap):
-    #   Wraps each QoS-Data MSDU with an A-MSDU sub-header so the peer's
-    #   MPDU parser can reassemble without dropping.  NOTE: the kernel
-    #   tx_amsdu counter stays 0 with amsdu=1 by design — the counter only
-    #   increments for amsdu=2 (multi-MSDU gather).  amsdu=1 is the safe
-    #   production setting; amsdu=2 requires awdl_collect_us tuning.
-    #
-    # awdl_tx_capacity=256:
-    #   Increases the bridge TX queue depth from the default 64 to 256 so
-    #   bursts during the AirDrop Upload phase are not back-pressured by
-    #   NETDEV_TX_BUSY too early.
-    # Safe production tuning before awdl_enable=1 (keep default PHY/MTU=1450 for Apple/Broadcom interop).
-    [ -w "$PARAMS/awdl_phy" ]         && echo 0   > "$PARAMS/awdl_phy"         2>/dev/null || true
-    [ -w "$PARAMS/awdl_amsdu" ]       && echo 1   > "$PARAMS/awdl_amsdu"       2>/dev/null || true
-    [ -w "$PARAMS/awdl_tx_capacity" ] && echo 256 > "$PARAMS/awdl_tx_capacity" 2>/dev/null || true
-    echo 1 > "$PARAMS/awdl_enable" || { set_error "Failed writing awdl_enable=1 (check SELinux)"; return 1; }
+  case $(settings get global wifi_on) in
+    1|2)
+      : > "$RUN/wifi_was_on"
+      wifi set-wifi-enabled disabled > /dev/null
+      # It may only just have been starting.
+      while line /sys/class/net/wlan0/flags; :; do
+        [ $((${R:-0} & 1)) = 0 ] && case $(wifi status) in "Wifi is disabled"*) break ;; esac
+        [ $i -lt 100 ] || return 1
+        sleep 0.05
+        i=$((i + 1))
+      done
+      ;;
+  esac
+
+  echo 4 > $P/con_mode || return 1
+  ip link set wlan0 up || return 1
+  # What `echo 1 > awdl_enable` does, in steps: that one waits 3 s for a
+  # state this interface never gets to.
+  echo $AWDL_CHANNEL > $P/awdlp_ndi || return 1
+  sleep 0.1
+  echo 1 > $P/awdlp_bridge || return 1
+  line $P/awdl_status; vdev=${R##*vdev=}; vdev=${vdev%%[!0-9]*}
+  line $P/awdl_mac; mac=$R
+  [ -d /sys/class/net/awdlmon0 ] && [ -n "$vdev" ] && [ -n "$mac" ] || return 1
+
+  if wide; then
+    echo "80 MHz" > "$RUN/link"
+    echo 307 > $P/awdlp_data_rate
+    set -- --amsdu --max-frame 7900 --wide-rate vht7x2 --adaptive --vht-caps 038001b0:fffa
+    ip link set awdlmon0 mtu 11500 txqueuelen 8
+  else
+    echo "20 MHz" > "$RUN/link"
+    "$BIN/mi8radio" width wlan0 $AWDL_CHANNEL 20 || return 1
+    echo 207 > $P/awdlp_data_rate
+    set -- --ht-caps 11ad:ffff
+    ip link set awdlmon0 mtu 8192
   fi
-  # Mi 8: the hardware ACKs the NDI's own MAC, so owly must use it
-  AWDL_MAC="$(cat "$PARAMS/awdl_mac" 2>/dev/null)"
-  save_config 2>/dev/null || true
-  # Mi 8: arm the hardware ACK filter for our AWDL MAC on the NDI vdev;
-  # without it the radio never ACKs unicast to us (91% retries, ~17 KB/s)
-  _v="$(sed -n 's/.*vdev=\([0-9]*\).*/\1/p' "$PARAMS/awdl_status" 2>/dev/null)"
-  [ -n "$_v" ] && [ -n "$AWDL_MAC" ] && echo "$_v $AWDL_FREQ $AWDL_MAC 1" > "$PARAMS/awdlp_rxf" 2>/dev/null || true
+  # The hardware acknowledges what is sent to this address, and only then.
+  echo "$vdev $AWDL_FREQ $mac 1" > $P/awdlp_rxf || return 1
+  [ -w $TX/stats ] && echo 0 > $TX/stats
+  ip link set awdlmon0 up || return 1
 
-  ip link set awdlmon0 mtu 8192 2>/dev/null || true
-  ip link set awdlmon0 up || { set_error "Failed bringing awdlmon0 up"; return 1; }
-
-  for q in /sys/class/net/awdlmon0/queues/tx-*/xps_cpus; do
-    [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
+  # The small cores are too slow for this: frames come at 40 MB/s.
+  : > "$RUN/standalone.log"
+  setsid nohup taskset f0 nice -n -20 "$OWLY" standalone \
+    --monitor awdlmon0 --tap awdl0 --channel $AWDL_CHANNEL --mac "$mac" --name "$DEVICE_NAME" \
+    --peers-file "$RUN/peers.txt" --presence fixed --block-ack --slot-psf 5000 --echo-age 1200 "$@" \
+    >> "$RUN/standalone.log" 2>&1 < /dev/null &
+  echo $! > "$RUN/standalone.pid"
+  i=0
+  while [ ! -d /sys/class/net/awdl0 ]; do
+    [ $i -lt 100 ] && [ -d "/proc/$!" ] || return 1
+    sleep 0.02
+    i=$((i + 1))
   done
-  [ -w /sys/class/net/awdlmon0/queues/tx-0/xps_cpus ] && echo ff > /sys/class/net/awdlmon0/queues/tx-0/xps_cpus 2>/dev/null || true
+  ip link set awdl0 mtu 1450
 
-  setup_port8770_redirect
-
-  if ! read_pid "$RUN_DIR/standalone.pid" >/dev/null; then
-    if [ ! -x "$OWLY_BIN" ]; then
-      set_error "Missing executable owly binary: $OWLY_BIN"
-      return 1
-    fi
-    : > "$RUN_DIR/standalone.log"
-    chmod 0644 "$RUN_DIR/standalone.log" 2>/dev/null || true
-    HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
-      nohup "$OWLY_BIN" standalone \
-        --monitor awdlmon0 \
-        --tap awdl0 \
-        --channel "$AWDL_CHANNEL" \
-        --mac "$AWDL_MAC" \
-        --name "$DEVICE_NAME" \
-        --presence "${AWDL_PRESENCE:-share}" \
-        --peers-file "$PEERS_FILE" \
-        >> "$RUN_DIR/standalone.log" 2>&1 &
-    echo $! > "$RUN_DIR/standalone.pid"
-
-    # Wait up to 5s for awdl0 TAP interface
+  # Owly's route for AirDrop's connections gets a congestion control that
+  # knows a pause of half a second is normal here.
+  if [ -d /sys/module/tcp_awdl ] || "$BIN/mi8radio" load "$LIB/tcp_awdl.ko" window=6000; then
     i=0
-    while [ ! -d /sys/class/net/awdl0 ] && [ "$i" -lt 25 ]; do
-      sleep 0.2 2>/dev/null || sleep 1
+    while [ $i -lt 20 ]; do
+      r=$(ip -6 route show table 250 dev awdl0)
+      case $r in *fe80::/64*) break ;; esac
+      sleep 0.05
       i=$((i + 1))
     done
-    if [ ! -d /sys/class/net/awdl0 ]; then
-      set_error "owly standalone failed to bring up awdl0"
-      return 1
-    fi
-
-    # awdl0 TAP interface tuning (best-effort — not fatal if unsupported).
-    #
-    # MTU 7935: largest A-MSDU payload (awdl_amsdu_bytes default) so owly
-    #           does not fragment before the bridge layer does.
-    # TCP wmem/rmem: larger send/receive buffers reduce round-trips over the
-    #           ~65 ms AWDL slot cycle.  Values are per-socket maximums; the
-    #           OS will not allocate all of them unless the socket actually
-    #           needs it.  Set conservatively to 4 MB (4194304 bytes) which
-    #           is 2× the typical AirDrop Upload payload (1-2 MB) so the
-    #           kernel can pipeline the entire transfer without stalling.
-    # Keep awdl0 MTU at 1450 (Apple/Broadcom AWDL standard); tune 4 MB TCP buffers.
-    ip link set awdl0 mtu 1450 2>/dev/null || true
-    sysctl -w net.core.wmem_max=4194304     2>/dev/null || true
-    sysctl -w net.core.rmem_max=4194304     2>/dev/null || true
-    sysctl -w net.ipv4.tcp_wmem="4096 87380 4194304"  2>/dev/null || true
-    sysctl -w net.ipv4.tcp_rmem="4096 87380 4194304"  2>/dev/null || true
-    # Disable Nagle on the loopback path owly uses for HTTPS; not harmful.
-    sysctl -w net.ipv4.tcp_low_latency=1    2>/dev/null || true
+    ip -6 route replace fe80::/64 dev awdl0 table 250 congctl awdl rto_min 1s initcwnd 100
   fi
-  clear_error
-  return 0
+  # Receive buffers: Android sets them for each network.
+  read -r _ _ r < /proc/sys/net/ipv4/tcp_rmem
+  [ "${r:-0}" -ge 4194304 ] || echo "4096 87380 4194304" > /proc/sys/net/ipv4/tcp_rmem
+
+  frames_go_out || return 1
+  rm -f "$RUN/last_error.txt"
+}
+
+# Leaves AirDrop mode, without Wi-Fi yet
+radio_off() {
+  end "$RUN/standalone.pid" owly
+  line $P/con_mode
+  if [ "$R" = 4 ]; then
+    if [ -d /sys/class/net/awdlmon0 ]; then
+      ip link set awdlmon0 down
+      # Before monitor mode ends, or the firmware crashes
+      echo 0 > $P/awdl_enable
+    fi
+    echo 0 > $P/con_mode
+  fi
+  rm -f "$RUN/peers.txt" "$RUN/link"
+}
+
+radio_down() {
+  radio_off
+  if [ -f "$RUN/wifi_was_on" ]; then
+    wifi set-wifi-enabled enabled > /dev/null && rm -f "$RUN/wifi_was_on"
+    detached _rejoin
+  fi
+  echo airdrop > /sys/power/wake_unlock 2>/dev/null
+}
+
+# Android waits for a scan before it joins a network again, and with the
+# screen off it doesn't start one.
+cmd__rejoin() {
+  typeset i=0 scan=0
+  while [ $i -lt 120 ]; do
+    line $P/con_mode; [ "$R" = 0 ] || return
+    if [ $i -ge $scan ]; then
+      # Until Wi-Fi has started, it ignores the request. The next one waits 6.5 s:
+      # after the driver's restart the first login may fail, and a scan would
+      # break off Android's second attempt.
+      case $(wifi status) in "Wifi is enabled"*) wifi start-scan; scan=$((i + 28)) ;; esac
+    fi
+    sleep 0.2
+    case $(ip -4 addr show dev wlan0) in *"inet "*) return ;; esac
+    i=$((i + 1))
+  done
+}
+
+# --- who needs the radio ----------------------------------------------------
+
+held() {
+  typeset f p c
+  for f in "$RUN"/holds/*; do
+    [ -f "$f" ] || continue
+    p=${f##*/} c=
+    [ -r "/proc/$p/comm" ] && read -r c 2>/dev/null < "/proc/$p/comm"
+    case $c in airdropctl|sh) return 0 ;; esac
+    rm -f "$f"
+  done
+  return 1
+}
+
+receiving() { alive "$RUN/watch.pid" airdropctl; }
+
+# The radio is up for us until we end.
+take() {
+  typeset rc
+  lock
+  : > "$RUN/holds/$$"
+  trap release EXIT
+  trap 'exit 130' HUP INT TERM
+  radio_up
+  rc=$?
+  write_state
+  unlock
+  return $rc
+}
+
+release() {
+  trap - EXIT
+  # Not to be left halfway
+  trap '' HUP INT TERM
+  lock
+  rm -f "$RUN/holds/$$"
+  receiving || held || radio_down
+  write_state
+  unlock
+}
+
+# --- receiving --------------------------------------------------------------
+
+start_receiver() {
+  typeset i=0
+  stop_receiver
+  mkdir -p "$DOWNLOAD_DIR"
+  detached _receive "$1"
+  # Until it has announced itself
+  while [ ! -f "$RUN/ready" ]; do
+    [ $i -lt 100 ] || { error "The receiver didn't start."; return 1; }
+    sleep 0.05
+    i=$((i + 1))
+  done
 }
 
 stop_receiver() {
-  stop_pidfile "$RUN_DIR/receive.pid"
-  stop_pidfile "$RUN_DIR/receive.hold.pid"
-  rm -f "$RUN_DIR/receive.in" "$PENDING_FILE"
+  end "$RUN/watch.pid" airdropctl
+  # It withdraws its name from the network first.
+  end "$RUN/receive.pid" owly
+  rm -f "$RUN/ready" "$RUN/pending" "$RUN/receive.in" "$RUN/receive.out"
 }
 
-start_receiver() {
-  mode="$1"
-  stop_receiver
-  mkdir -p "$DOWNLOAD_DIR" 2>/dev/null || true
-  : > "$RUN_DIR/receive.log"
-  chmod 0644 "$RUN_DIR/receive.log" 2>/dev/null || true
+# Runs the receiver and tells the app what it says. Its first argument is the
+# mode, ask or auto.
+cmd__receive() {
+  typeset mode=$1 l id last told=0
+  # Not saved yet when we're started
+  RECEIVE_MODE=$mode PREFERRED_MODE=$mode
+  set -A request
+  echo $$ > "$RUN/watch.pid"
+  : > "$RUN/receive.log"
+  rm -f "$RUN/receive.in" "$RUN/receive.out"
+  mkfifo -m 600 "$RUN/receive.in" "$RUN/receive.out" || exit 1
+  set -- --json --iface awdl0 --name "$DEVICE_NAME" --dir "$DOWNLOAD_DIR" --ask-timeout $ASK_SECS
+  [ "$mode" = auto ] && set -- "$@" --accept
+  "$OWLY" receive "$@" 0<> "$RUN/receive.in" > "$RUN/receive.out" 2>> "$RUN/receive.log" &
+  echo $! > "$RUN/receive.pid"
+  exec 4< "$RUN/receive.out"
 
-  if [ "$mode" = "auto" ]; then
-    HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
-      nohup "$OWLY_BIN" receive \
-        --iface awdl0 \
-        --name "$DEVICE_NAME" \
-        --dir "$DOWNLOAD_DIR" \
-        --accept \
-        >> "$RUN_DIR/receive.log" 2>&1 &
-    echo $! > "$RUN_DIR/receive.pid"
-  elif [ "$mode" = "ask" ]; then
-    rm -f "$RUN_DIR/receive.in"
-    mkfifo "$RUN_DIR/receive.in"
-    chmod 0600 "$RUN_DIR/receive.in" 2>/dev/null || true
-    # Keep write-end open so owly receive blocks cleanly waiting for y/n answers
-    ( while true; do sleep 3600; done ) > "$RUN_DIR/receive.in" 2>/dev/null &
-    echo $! > "$RUN_DIR/receive.hold.pid"
+  now; last=$NOW
+  while :; do
+    IFS= read -r -t 2 -u4 l 2> /dev/null
+    case $? in
+      0) ;;
+      2) continue ;;
+      142)
+        # Nothing new. Is all well, and is anybody still interested?
+        radio_ok || { detached _lost; exit; }
+        [ "$RUN/peers.txt" -nt "$STATE" ] && write_state
+        now
+        [ $((NOW - last)) -lt $IDLE_SECS ] || { detached stop; exit; }
+        continue
+        ;;
+      *)
+        detached _lost
+        exit
+        ;;
+    esac
+    now; last=$NOW
+    id=${l#*\"id\":}; id=${id%%[!0-9]*}
+    case $l in
+      '{"event":"ready"'*) : > "$RUN/ready"; continue ;;
+      '{"event":"request"'*)
+        request[$id]=$l
+        if [ "$mode" = ask ]; then
+          print -r -- "$l" > "$RUN/pending"
+          write_state
+        fi
+        print -r -- "$l" >> "$RUN/receive.log"
+        ;;
+      '{"event":"progress"'*)
+        # Each takes a process, so not all four a second
+        [ "$NOW" = "$told" ] && continue
+        told=$NOW
+        ;;
+      *)
+        line "$RUN/pending"
+        case $R in *"\"id\":$id,"*) rm -f "$RUN/pending"; write_state ;; esac
+        print -r -- "$l" >> "$RUN/receive.log"
+        ;;
+    esac
+    broadcast -a $APP.ACTION_EVENT --es mode "$mode" --es event "$l" --es request "${request[${id:-0}]:-}"
+  done
+}
 
-    HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
-      nohup "$OWLY_BIN" receive \
-        --iface awdl0 \
-        --name "$DEVICE_NAME" \
-        --dir "$DOWNLOAD_DIR" \
-        < "$RUN_DIR/receive.in" \
-        >> "$RUN_DIR/receive.log" 2>&1 &
-    echo $! > "$RUN_DIR/receive.pid"
+# The radio or the receiver stopped by itself.
+cmd__lost() {
+  typeset mode
+  lock
+  mode=$RECEIVE_MODE
+  if radio_ok && { [ $mode = off ] || alive "$RUN/receive.pid" owly; }; then
+    unlock
+    return
   fi
+  stop_receiver
+  if [ $mode = off ] && ! held; then
+    # Turned off meanwhile
+    radio_any && radio_down
+    write_state
+    unlock
+    return
+  fi
+  now; line "$RUN/restarted"
+  if [ "$(settings get global wifi_on)" = 1 ]; then
+    # Turned on by hand. Android can't start it in this mode, but tries.
+    : > "$RUN/wifi_was_on"
+    RECEIVE_MODE=off
+    radio_down
+  elif [ -z "$R" ] || [ $((NOW - R)) -gt 60 ]; then
+    echo $NOW > "$RUN/restarted"
+    radio_ok || radio_up
+    if [ $? != 0 ] || { [ $mode != off ] && ! start_receiver $mode; }; then
+      RECEIVE_MODE=off
+      radio_down
+    fi
+  else
+    RECEIVE_MODE=off
+    radio_down
+    error "AirDrop stopped working and was turned off."
+  fi
+  save_config
+  write_state
+  unlock
+  changed
+}
+
+# --- commands ---------------------------------------------------------------
+
+cmd_status() {
+  if radio_any && ! receiving && ! held; then
+    # Whoever needed it was killed. The phone has no Wi-Fi like this.
+    lock
+    receiving || held || { RECEIVE_MODE=off; save_config; radio_down; }
+    unlock
+  fi
+  write_state
+  cat "$STATE"
 }
 
 cmd_start() {
-  target_mode="${1:-$PREFERRED_MODE}"
-  [ "$target_mode" = "off" ] && target_mode="ask"
-  case "$target_mode" in
-    ask|auto)
-      rm -f "$EPHEMERAL_FLAG"
-      RECEIVE_MODE="$target_mode"
-      PREFERRED_MODE="$target_mode"
-      save_config
-      radio_up || { write_state; return 1; }
-      start_receiver "$target_mode"
-      ;;
-    send-only)
-      radio_up || { write_state; return 1; }
-      ;;
-    *)
-      echo "ERROR: Invalid mode '$target_mode' (expected ask|auto|send-only)" >&2
-      return 1
-      ;;
-  esac
+  typeset mode=${1:-}
+  lock
+  [ -n "$mode" ] || mode=$PREFERRED_MODE
+  case $mode in ask|auto) ;; *) echo "expected ask or auto, not '$mode'" >&2; exit 2 ;; esac
+  if [ $mode = $RECEIVE_MODE ] && receiving && radio_ok; then
+    :
+  elif radio_up && start_receiver $mode; then
+    RECEIVE_MODE=$mode
+    PREFERRED_MODE=$mode
+  else
+    RECEIVE_MODE=off
+    stop_receiver
+    held || radio_down
+  fi
+  save_config
   write_state
-  notify_app_state
+  unlock
+  changed
+  [ $RECEIVE_MODE != off ] || return 1
+  advertise
+  return 0
 }
 
 cmd_stop() {
-  rm -f "$EPHEMERAL_FLAG"
-  cleanup_port8770_redirect
+  lock
   stop_receiver
-  stop_pidfile "$RUN_DIR/standalone.pid"
-  if is_driver_loaded && is_awdl_enabled; then
-    pkill -f "owly standalone" 2>/dev/null || true; sleep 1; echo 0 > "$PARAMS/awdl_enable" 2>/dev/null || true; mi8_exit_monitor
-  fi
-  rm -f "$PEERS_FILE"
-  RECEIVE_MODE="off"
+  held || { radio_any && radio_down; }
+  RECEIVE_MODE=off
+  rm -f "$RUN/last_error.txt"
   save_config
   write_state
-  notify_app_state
+  unlock
+  changed
 }
 
 cmd_toggle() {
-  if read_pid "$RUN_DIR/receive.pid" >/dev/null || [ "$RECEIVE_MODE" != "off" ]; then
-    cmd_stop
-  else
-    cmd_start "${PREFERRED_MODE:-ask}"
-  fi
-}
-
-cmd_set_mode() {
-  new_mode="${1:-off}"
-  case "$new_mode" in
-    off)
-      cmd_stop
-      ;;
-    ask|auto)
-      cmd_start "$new_mode"
-      ;;
-    *)
-      echo "ERROR: Unknown mode '$new_mode'" >&2
-      return 1
-      ;;
-  esac
+  load_config
+  if [ $RECEIVE_MODE = off ]; then cmd_start; else cmd_stop; fi
 }
 
 cmd_set_config() {
-  was_active=0
-  active_mode="$RECEIVE_MODE"
-  if read_pid "$RUN_DIR/standalone.pid" >/dev/null; then
-    was_active=1
-  fi
-
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --name)
-        DEVICE_NAME="${2:-$DEVICE_NAME}"
-        shift 2
-        ;;
-      --dir)
-        DOWNLOAD_DIR="${2:-$DOWNLOAD_DIR}"
-        shift 2
-        ;;
-      --channel)
-        AWDL_CHANNEL="${2:-6}"
-        shift 2
-        ;;
-      --mac)
-        AWDL_MAC="${2:-$AWDL_MAC}"
-        shift 2
-        ;;
-      --auto-start)
-        AUTO_START="${2:-0}"
-        shift 2
-        ;;
-      *)
-        shift
-        ;;
+  typeset mode up= again=
+  lock
+  radio_ok && up=1
+  while [ $# -ge 2 ]; do
+    case $1 in
+      --name) [ -n "$2" ] && [ "$2" != "$DEVICE_NAME" ] && { DEVICE_NAME=$2; again=1; } ;;
+      --channel) [ "$2" != "$AWDL_CHANNEL" ] && { AWDL_CHANNEL=$2; again=1; } ;;
+      --dir) [ -n "$2" ] && DOWNLOAD_DIR=$2 ;;
+      --auto-start) [ "$2" = 1 ] && AUTO_START=1 || AUTO_START=0 ;;
+      *) echo "unknown setting $1" >&2; exit 2 ;;
     esac
+    shift 2
   done
-
-  normalize_channel
   save_config
-
-  if [ "$was_active" = "1" ] && [ "$active_mode" != "off" ]; then
-    cmd_stop >/dev/null
-    cmd_start "$active_mode" >/dev/null
-  else
-    write_state
-    notify_app_state
-  fi
-}
-
-cmd_ensure_radio() {
-  if ! read_pid "$RUN_DIR/standalone.pid" >/dev/null; then
-    touch "$EPHEMERAL_FLAG"
-    radio_up || { write_state; return 1; }
-    write_state
-  fi
-}
-
-cmd_release_radio() {
-  if [ -f "$EPHEMERAL_FLAG" ] && [ "$RECEIVE_MODE" = "off" ]; then
-    rm -f "$EPHEMERAL_FLAG"
-    stop_pidfile "$RUN_DIR/standalone.pid"
-    if is_driver_loaded && is_awdl_enabled; then
-      pkill -f "owly standalone" 2>/dev/null || true; sleep 1; echo 0 > "$PARAMS/awdl_enable" 2>/dev/null || true; mi8_exit_monitor
+  load_config
+  mode=$RECEIVE_MODE
+  if [ -n "$up" ]; then
+    stop_receiver
+    [ -n "$again" ] && radio_down
+    if ! radio_up || { [ $mode != off ] && ! start_receiver $mode; }; then
+      RECEIVE_MODE=off
+      save_config
+      held || radio_down
     fi
-    rm -f "$PEERS_FILE"
-    write_state
   fi
+  write_state
+  unlock
+  changed
 }
 
-cmd_browse() {
-  secs="${1:-5}"
-  ephemeral=0
-  if ! read_pid "$RUN_DIR/standalone.pid" >/dev/null; then
-    ephemeral=1
-    radio_up || {
-      err_msg="$(cat "$LAST_ERR_FILE" 2>/dev/null)"
-      [ -z "$err_msg" ] && err_msg="Failed to bring up AWDL radio"
-      echo "$err_msg" >&2
-      return 1
-    }
-    sleep 1
-  fi
-
-  out_file="$RUN_DIR/browse.out.$$"
-  HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
-    "$OWLY_BIN" browse --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" \
-    > "$out_file" 2>&1 || true
-
-  # Fix #5: scan browse output for "name=Some("<Name>")" + "mac=<MAC>" entries
-  # and record them into peer_names.tsv so emit_peers_json can show human names.
-  if [ -f "$out_file" ]; then
-    while IFS= read -r bline; do
-      b_name="$(printf '%s' "$bline" | sed -n 's/.*name=Some("\([^"]*\)").*/\1/p')"
-      b_mac="$(printf '%s' "$bline" | sed -n 's/.*mac=\([0-9a-fA-F:]\{17\}\).*/\1/p')"
-      if [ -n "$b_name" ] && [ -n "$b_mac" ]; then
-        touch "$PEER_NAMES_FILE" 2>/dev/null || true
-        existing="$(grep -m1 "^${b_mac}	" "$PEER_NAMES_FILE" 2>/dev/null || true)"
-        if [ -z "$existing" ]; then
-          printf '%s\t%s\n' "$b_mac" "$b_name" >> "$PEER_NAMES_FILE"
-        else
-          tmp_pn="$PEER_NAMES_FILE.tmp.$$"
-          grep -v "^${b_mac}	" "$PEER_NAMES_FILE" > "$tmp_pn" 2>/dev/null || true
-          printf '%s\t%s\n' "$b_mac" "$b_name" >> "$tmp_pn"
-          mv -f "$tmp_pn" "$PEER_NAMES_FILE"
-        fi
-        chmod 0644 "$PEER_NAMES_FILE" 2>/dev/null || true
+# Checks the kernel, and enters AirDrop mode anew if it's on.
+cmd_load() {
+  typeset mode
+  lock
+  mode=$RECEIVE_MODE
+  if [ ! -e $P/awdlp_ndi ]; then
+    error "This kernel can't do AirDrop. Boot the Mi 8 AWDL kernel."
+  else
+    rm -f "$RUN/last_error.txt"
+    if radio_any; then
+      stop_receiver
+      radio_off
+      if ! radio_up || { [ $mode != off ] && ! start_receiver $mode; }; then
+        RECEIVE_MODE=off
+        save_config
+        radio_down
       fi
-    done < "$out_file"
+    fi
   fi
-
-  # Build JSON with both raw browse lines and current AWDL peers
-  printf '{"ok":true,"raw_lines":['
-  first=1
-  while IFS= read -r line; do
-    [ -z "$line" ] && continue
-    [ "$first" = "0" ] && printf ','
-    first=0
-    printf '"%s"' "$(json_escape "$line")"
-  done < "$out_file"
-  printf '],"peers":'
-  emit_peers_json
-  printf '}\n'
-
-  rm -f "$out_file"
-  if [ "$ephemeral" = "1" ] && [ ! -f "$EPHEMERAL_FLAG" ] && [ "$RECEIVE_MODE" = "off" ]; then
-    stop_pidfile "$RUN_DIR/standalone.pid"
-    pkill -f "owly standalone" 2>/dev/null || true; sleep 1; echo 0 > "$PARAMS/awdl_enable" 2>/dev/null || true; mi8_exit_monitor
-    rm -f "$PEERS_FILE"
-    write_state
-  fi
+  write_state
+  unlock
+  changed
 }
 
-cmd_send() {
-  target_name=""
-  target_mac=""
-  target_url=""
-  secs="30"
+# Keeps the radio up until our input closes, which it also does when the
+# program that started us dies. The state is the first thing we say.
+cmd_hold() {
+  take
+  typeset rc=$? l
+  cat "$STATE"
+  [ $rc = 0 ] || exit 1
+  while :; do
+    # 142 is the timeout, 2 an interruption: a process we started has ended.
+    read -r -t 2 -u3 l 2> /dev/null
+    case $? in 0|142|2) ;; *) exit 0 ;; esac
+    radio_ok && continue
+    # Being restarted, or lost
+    cmd__lost
+    radio_ok || exit 1
+  done
+}
 
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --to) target_name="${2:-}"; shift 2 ;;
-      --mac) target_mac="${2:-}"; shift 2 ;;
-      --url) target_url="${2:-}"; shift 2 ;;
-      --seconds) secs="${2:-30}"; shift 2 ;;
+# Runs Owly until it ends. With --attached, also until our input closes.
+owly() {
+  typeset p w rc l
+  if [ -z "$ATTACHED" ]; then
+    taskset f0 "$OWLY" "$@" 2>> "$RUN/send.log" < /dev/null
+    return
+  fi
+  taskset f0 "$OWLY" "$@" 2>> "$RUN/send.log" < /dev/null &
+  p=$!
+  ( trap - EXIT; while read -r l; do :; done; kill $p ) <&3 > /dev/null 2>&1 &
+  w=$!
+  wait $p
+  rc=$?
+  # Not by TERM: mksh passes that on to its whole process group, so to us.
+  kill -9 $w 2>/dev/null
+  return $rc
+}
+
+# Prints a line for each device found, as it's found.
+cmd_browse() {
+  typeset rc
+  take || exit 1
+  owly browse --json --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "${1:-10}"
+  rc=$?
+  release
+  exit $rc
+}
+
+# send [--mac MAC | --to NAME] [--seconds N] {--url URL | [--] FILE...}
+cmd_send() {
+  typeset mac= to= url= secs=30 rc
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --mac) mac=$2; shift 2 ;;
+      --to) to=$2; shift 2 ;;
+      --url) url=$2; shift 2 ;;
+      --seconds) secs=$2; shift 2 ;;
       --) shift; break ;;
-      -*) shift ;;
       *) break ;;
     esac
   done
-
-  ephemeral=0
-  if ! read_pid "$RUN_DIR/standalone.pid" >/dev/null; then
-    ephemeral=1
-    radio_up || {
-      err_msg="$(cat "$LAST_ERR_FILE" 2>/dev/null)"
-      [ -z "$err_msg" ] && err_msg="Failed to bring up AWDL radio"
-      printf '{"ok":false,"error":"%s"}\n' "$(json_escape "$err_msg")"
-      return 1
-    }
-    sleep 1
+  if ! take; then
+    line "$RUN/last_error.txt"; json "$R"
+    print -r -- "{\"event\":\"failed\",\"reason\":\"$R\"}"
+    exit 2
   fi
-
-  out_file="$RUN_DIR/send.out.$$"
-  rc=0
-  if [ -n "$target_url" ]; then
-    if [ -n "$target_mac" ]; then
-      HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
-        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" --mac "$target_mac" --url "$target_url" > "$out_file" 2>&1 || rc=$?
-    elif [ -n "$target_name" ]; then
-      HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
-        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" --to "$target_name" --url "$target_url" > "$out_file" 2>&1 || rc=$?
-    else
-      HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
-        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" --url "$target_url" > "$out_file" 2>&1 || rc=$?
-    fi
-  else
-    if [ -n "$target_mac" ]; then
-      HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
-        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" --mac "$target_mac" "$@" > "$out_file" 2>&1 || rc=$?
-    elif [ -n "$target_name" ]; then
-      HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
-        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" --to "$target_name" "$@" > "$out_file" 2>&1 || rc=$?
-    else
-      HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
-        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" "$@" > "$out_file" 2>&1 || rc=$?
-    fi
-  fi
-
-  output="$(cat "$out_file" 2>/dev/null)"
-  rm -f "$out_file"
-
-  if [ "$ephemeral" = "1" ] && [ ! -f "$EPHEMERAL_FLAG" ] && [ "$RECEIVE_MODE" = "off" ]; then
-    stop_pidfile "$RUN_DIR/standalone.pid"
-    pkill -f "owly standalone" 2>/dev/null || true; sleep 1; echo 0 > "$PARAMS/awdl_enable" 2>/dev/null || true; mi8_exit_monitor
-    rm -f "$PEERS_FILE"
-    write_state
-  fi
-
-  if [ "$rc" -eq 0 ]; then
-    printf '{"ok":true,"exit_code":0,"output":"%s"}\n' "$(json_escape "$output")"
-  else
-    printf '{"ok":false,"exit_code":%d,"output":"%s"}\n' "$rc" "$(json_escape "$output")"
-  fi
-  return "$rc"
+  if [ -n "$url" ]; then set -- --url "$url"; else set -- -- "$@"; fi
+  if [ -n "$mac" ]; then set -- --mac "$mac" "$@"; elif [ -n "$to" ]; then set -- --to "$to" "$@"; fi
+  : > "$RUN/send.log"
+  owly send --json --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" "$@"
+  rc=$?
+  release
+  exit $rc
 }
 
+# accept|decline [ID]: without an ID, the request that's waiting
 cmd_answer() {
-  ans="$1"
-  if [ -p "$RUN_DIR/receive.in" ] && read_pid "$RUN_DIR/receive.pid" >/dev/null; then
-    printf '%s\n' "$ans" > "$RUN_DIR/receive.in"
-    rm -f "$PENDING_FILE"
-    write_state
-    notify_app_state
-    printf '{"ok":true,"answer":"%s"}\n' "$ans"
-  else
-    printf '{"ok":false,"error":"Receiver not waiting for input"}\n'
+  typeset yes=$1 id=${2:-} waiting
+  line "$RUN/pending"; waiting=$R
+  if [ -z "$id" ]; then id=${waiting#*\"id\":}; id=${id%%[!0-9]*}; fi
+  if [ -z "$id" ] || ! alive "$RUN/receive.pid" owly; then
+    echo '{"ok":false,"error":"Nothing is waiting for an answer"}'
     return 1
   fi
+  # Opened for reading too, so it can't block
+  echo "{\"id\":$id,\"accept\":$yes}" 1<> "$RUN/receive.in"
+  case $waiting in *"\"id\":$id,"*) rm -f "$RUN/pending"; write_state ;; esac
+  echo '{"ok":true}'
 }
 
-emit_peers_json() {
-  printf '['
-  first=1
-  if [ -f "$PEERS_FILE" ]; then
-    while IFS= read -r mac; do
-      mac="$(printf '%s' "$mac" | tr -d ' \r\t')"
-      [ -z "$mac" ] && continue
-      [ "$first" = "0" ] && printf ','
-      first=0
-      # Fix #5: look up human name from persistent peer_names.tsv cache first
-      pname=""
-      if [ -f "$PEER_NAMES_FILE" ]; then
-        pname="$(grep -m1 "^${mac}	" "$PEER_NAMES_FILE" 2>/dev/null | cut -f2)"
-      fi
-      # Fall back to last seen name from standalone.log
-      rssi=""
-      if [ -z "$pname" ] && [ -f "$RUN_DIR/standalone.log" ]; then
-        info="$(grep "$mac" "$RUN_DIR/standalone.log" 2>/dev/null | tail -n 1)"
-        if [ -n "$info" ]; then
-          pname="$(printf '%s' "$info" | sed -n 's/.*name=Some("\([^"]*\)").*/\1/p')"
-          rssi="$(printf '%s' "$info" | sed -n 's/.*rssi=Some(\(-\?[0-9]*\)).*/\1/p')"
-        fi
-      elif [ -f "$RUN_DIR/standalone.log" ]; then
-        info="$(grep "$mac" "$RUN_DIR/standalone.log" 2>/dev/null | tail -n 1)"
-        rssi="$(printf '%s' "$info" | sed -n 's/.*rssi=Some(\(-\?[0-9]*\)).*/\1/p')"
-      fi
-      printf '{"mac":"%s","name":"%s","rssi":%s}' \
-        "$(json_escape "$mac")" \
-        "$(json_escape "$pname")" \
-        "${rssi:-null}"
-    done < "$PEERS_FILE"
+# A list of the links received, next to the files
+cmd_save_link() {
+  mkdir -p "$DOWNLOAD_DIR"
+  print -r -- "$(date '+%Y-%m-%d %H:%M:%S')	$1	$2" >> "$DOWNLOAD_DIR/links.txt"
+  chmod 0664 "$DOWNLOAD_DIR/links.txt"
+}
+
+# At startup: nothing of an earlier run is left but its files.
+cmd_boot() {
+  lock
+  rm -rf "$RUN/holds" "$RUN/ipc"
+  mkdir "$RUN/holds"
+  rm -f "$RUN"/*.pid "$RUN"/state.json.* "$RUN/ready" "$RUN/pending" "$RUN/peers.txt" "$RUN/link" \
+    "$RUN/restarted" "$RUN/last_error.txt" "$RUN/receive.in" "$RUN/receive.out"
+  if [ -f "$RUN/wifi_was_on" ]; then
+    # It went down in AirDrop mode, with Wi-Fi off.
+    wifi set-wifi-enabled enabled > /dev/null && rm -f "$RUN/wifi_was_on"
   fi
-  printf ']'
-}
-
-emit_state_json() {
-  drv=false
-  is_driver_loaded && drv=true
-
-  awdl_en=false
-  awdl_stat=""
-  if [ -r "$PARAMS/awdl_status" ]; then
-    awdl_stat="$(cat "$PARAMS/awdl_status" 2>/dev/null)"
-    case "$awdl_stat" in
-      *enabled=1*) awdl_en=true ;;
-    esac
+  if [ $RECEIVE_MODE != off ] && [ "$AUTO_START" = 1 ]; then
+    unlock
+    cmd_start $RECEIVE_MODE
+  else
+    RECEIVE_MODE=off
+    save_config
+    write_state
+    unlock
   fi
-
-  st_pid="$(read_pid "$RUN_DIR/standalone.pid" 2>/dev/null || true)"
-  st_run=false
-  [ -n "$st_pid" ] && st_run=true
-
-  rx_pid="$(read_pid "$RUN_DIR/receive.pid" 2>/dev/null || true)"
-  rx_run=false
-  [ -n "$rx_pid" ] && rx_run=true
-
-  dm_pid="$(read_pid "$RUN_DIR/airdropd.pid" 2>/dev/null || true)"
-  dm_run=false
-  [ -n "$dm_pid" ] && dm_run=true
-
-  disc=false
-  if [ "$awdl_en" = "true" ] && [ "$st_run" = "true" ] && [ "$rx_run" = "true" ]; then
-    disc=true
-  fi
-
-  pending=""
-  [ -f "$PENDING_FILE" ] && pending="$(cat "$PENDING_FILE" 2>/dev/null)"
-
-  last_err=""
-  [ -f "$LAST_ERR_FILE" ] && last_err="$(cat "$LAST_ERR_FILE" 2>/dev/null)"
-
-  printf '{'
-  printf '"driver_loaded":%s,' "$drv"
-  printf '"awdl_enabled":%s,' "$awdl_en"
-  printf '"awdl_status":"%s",' "$(json_escape "$awdl_stat")"
-  printf '"standalone_running":%s,' "$st_run"
-  printf '"standalone_pid":%s,' "${st_pid:-0}"
-  printf '"receive_running":%s,' "$rx_run"
-  printf '"receive_pid":%s,' "${rx_pid:-0}"
-  printf '"daemon_running":%s,' "$dm_run"
-  printf '"discoverable":%s,' "$disc"
-  printf '"mode":"%s",' "$(json_escape "$RECEIVE_MODE")"
-  printf '"preferred_mode":"%s",' "$(json_escape "$PREFERRED_MODE")"
-  printf '"device_name":"%s",' "$(json_escape "$DEVICE_NAME")"
-  printf '"download_dir":"%s",' "$(json_escape "$DOWNLOAD_DIR")"
-  printf '"channel":%s,' "$AWDL_CHANNEL"
-  printf '"freq":%s,' "$AWDL_FREQ"
-  printf '"mac":"%s",' "$(json_escape "$AWDL_MAC")"
-  printf '"auto_start":%s,' "$([ "$AUTO_START" = "1" ] && echo true || echo false)"
-  printf '"pending_request":"%s",' "$(json_escape "$pending")"
-  printf '"last_error":"%s",' "$(json_escape "$last_err")"
-  printf '"peers":'
-  emit_peers_json
-  printf '}\n'
 }
 
-write_state() {
-  tmp="$STATE_FILE.tmp.$$"
-  emit_state_json > "$tmp"
-  chmod 0644 "$tmp" 2>/dev/null || true
-  mv -f "$tmp" "$STATE_FILE"
+cmd_logs() {
+  typeset f
+  for f in service standalone receive send; do
+    [ -s "$RUN/$f.log" ] || continue
+    echo "=== $f"
+    tail -n 40 "$RUN/$f.log"
+  done
+  [ -r $TX/stats ] && { echo "=== sending"; cat $TX/stats; }
 }
 
+# Android's services refuse a command whose input or output they may not touch,
+# such as a pipe of the app's. So what we start doesn't get ours.
+exec 3<&0 < /dev/null
+ATTACHED=
+[ "${1:-}" = --attached ] && { ATTACHED=1; shift; }
 load_config
-
-cmd="${1:-status}"
-shift 2>/dev/null || true
-
-case "$cmd" in
-  status)
-    write_state
-    cat "$STATE_FILE"
-    ;;
-  load)
-    cmd_load "${1:-}"
-    write_state
-    ;;
-  up|start)
-    cmd_start "${1:-$PREFERRED_MODE}"
-    cat "$STATE_FILE"
-    ;;
-  down|stop)
-    cmd_stop
-    cat "$STATE_FILE"
-    ;;
-  toggle)
-    cmd_toggle
-    cat "$STATE_FILE"
-    ;;
-  set-mode|receive-mode)
-    cmd_set_mode "${1:-off}"
-    cat "$STATE_FILE"
-    ;;
-  set-config)
-    cmd_set_config "$@"
-    cat "$STATE_FILE"
-    ;;
-  ensure-radio)
-    cmd_ensure_radio
-    cat "$STATE_FILE"
-    ;;
-  release-radio)
-    cmd_release_radio
-    cat "$STATE_FILE"
-    ;;
-  browse)
-    cmd_browse "${1:-5}"
-    ;;
-  send)
-    cmd_send "$@"
-    ;;
-  accept)
-    cmd_answer "y"
-    ;;
-  decline)
-    cmd_answer "n"
-    ;;
-  logs)
-    for f in service.log airdropd.log standalone.log receive.log; do
-      if [ -f "$RUN_DIR/$f" ]; then
-        echo "=== $f ==="
-        tail -n 40 "$RUN_DIR/$f"
-      fi
-    done
-    ;;
+what=${1:-status}
+[ $# -gt 0 ] && shift
+case $what in
+  status) cmd_status ;;
+  start) cmd_start "$@"; rc=$?; cat "$STATE"; exit $rc ;;
+  stop) cmd_stop; cat "$STATE" ;;
+  toggle) cmd_toggle; cat "$STATE" ;;
+  set-mode) if [ "${1:-off}" = off ]; then cmd_stop; else cmd_start "$1"; fi; cat "$STATE" ;;
+  set-config) cmd_set_config "$@"; cat "$STATE" ;;
+  load) cmd_load; cat "$STATE" ;;
+  hold) cmd_hold ;;
+  browse) cmd_browse "$@" ;;
+  send) cmd_send "$@" ;;
+  accept) cmd_answer true "$@" ;;
+  decline) cmd_answer false "$@" ;;
+  save-link) cmd_save_link "$@" ;;
+  boot) cmd_boot ;;
+  logs) cmd_logs ;;
+  _receive|_lost|_rejoin) cmd_$what "$@" ;;
   *)
-    echo "Usage: $0 {status|load|start [ask|auto|send-only]|stop|toggle|set-mode <off|ask|auto>|set-config [--name .. --dir .. --channel .. --mac .. --auto-start 0|1]|ensure-radio|release-radio|browse [secs]|send [--mac ..|--to ..] [--url ..] [files...]|accept|decline|logs}" >&2
-    exit 1
+    cat >&2 <<'EOF'
+usage: airdropctl COMMAND
+
+  status                          the state, as JSON
+  start [ask|auto]                receive, asking first or not
+  stop
+  toggle
+  set-mode off|ask|auto
+  set-config [--name NAME] [--dir DIR] [--channel 149|44|6] [--auto-start 0|1]
+  browse [SECONDS]                devices that can receive, as they're found
+  send [--mac MAC | --to NAME] [--seconds N] {--url URL | [--] FILE...}
+  accept [ID], decline [ID]       answer a request
+  hold                            keep the radio up until the input closes
+  load                            check the kernel, restart the radio if it's up
+  logs
+
+browse and send print JSON lines (Owly's docs/cli-json.md). After --attached,
+as in `airdropctl --attached send ...`, they stop when their input closes.
+EOF
+    exit 2
     ;;
 esac

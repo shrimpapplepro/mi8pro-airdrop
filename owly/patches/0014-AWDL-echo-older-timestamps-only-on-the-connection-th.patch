@@ -1,0 +1,287 @@
+From 7e351b8e7958d2209d2707656895469608f40713 Mon Sep 17 00:00:00 2001
+From: shrimpapplepro <96687059+shrimpapplepro@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 08:54:50 +0800
+Subject: [PATCH 14/21] AWDL: echo older timestamps only on the connection that
+ brings a file
+
+A handshake's ACK went out with one too, once anything had sent us 256 KB.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ crates/owly-awdl/src/frame.rs   |  8 ++++-
+ crates/owly-awdl/src/ip.rs      | 14 +++++++-
+ crates/owly-awdl/src/node.rs    |  9 +++--
+ crates/owly-awdl/src/peer.rs    | 58 +++++++++++++++++++++++++--------
+ crates/owly-awdl/src/reorder.rs |  3 +-
+ crates/owly-awdl/tests/node.rs  | 41 ++++++++++++++++++++---
+ 6 files changed, 110 insertions(+), 23 deletions(-)
+
+diff --git a/crates/owly-awdl/src/frame.rs b/crates/owly-awdl/src/frame.rs
+index 6f1187e..4f5b4bb 100644
+--- a/crates/owly-awdl/src/frame.rs
++++ b/crates/owly-awdl/src/frame.rs
+@@ -350,7 +350,13 @@ pub fn data_frame(src: MacAddr, dst: MacAddr, seq: u16, awdl_seq: u16, packet: &
+ 
+ /// AWDL-13: a QoS data frame (TID 0, single MSDU) carrying one IPv6 packet,
+ /// required by WCN7851 `wma_awdl_bridge` and Broadcom `brcmfmac` AWDL decap.
+-pub fn qos_data_frame(src: MacAddr, dst: MacAddr, seq: u16, awdl_seq: u16, packet: &[u8]) -> Vec<u8> {
++pub fn qos_data_frame(
++    src: MacAddr,
++    dst: MacAddr,
++    seq: u16,
++    awdl_seq: u16,
++    packet: &[u8],
++) -> Vec<u8> {
+     let mut out = Vec::with_capacity(HEADER_LEN + 2 + DATA_HEADER_LEN + packet.len());
+     put_header(&mut out, fc::QOS_DATA, dst, src, seq);
+     out.le16(0x0000); // QoS control: TID 0, normal ACK, single MSDU
+diff --git a/crates/owly-awdl/src/ip.rs b/crates/owly-awdl/src/ip.rs
+index 6704665..57bc316 100644
+--- a/crates/owly-awdl/src/ip.rs
++++ b/crates/owly-awdl/src/ip.rs
+@@ -67,6 +67,15 @@ impl Ipv6Packet {
+         addrs(&self.data)
+     }
+ 
++    /// Of a TCP segment: the ports it's from and to, and how much data it
++    /// carries.
++    pub fn tcp(&self) -> Option<(u16, u16, usize)> {
++        let tcp = upper(&self.data, TCP).filter(|t| t.len() >= 20)?;
++        let port = |at: usize| u16::from_be_bytes([tcp[at], tcp[at + 1]]);
++        let headers = usize::from(tcp[12] >> 4) * 4;
++        Some((port(0), port(2), tcp.len().saturating_sub(headers)))
++    }
++
+     /// A TCP SYN to `local` carrying nothing else: the start of a
+     /// connection, as a peer opens one.
+     pub fn is_bare_syn_to(&self, local: MacAddr) -> bool {
+@@ -252,7 +261,10 @@ mod tests {
+             let mut p = before.clone();
+             assert!(p.age_echo(300));
+             let echo = HEADER_LEN + 20 + 8;
+-            assert_eq!(p.data[echo..echo + 4], (256u32.wrapping_sub(300)).to_be_bytes());
++            assert_eq!(
++                p.data[echo..echo + 4],
++                (256u32.wrapping_sub(300)).to_be_bytes()
++            );
+             let (s, d) = p.addrs().unwrap();
+             assert_eq!(checksum(s, d, TCP, &p.data[HEADER_LEN..]), 0);
+             for (i, (a, b)) in before.data.iter().zip(&p.data).enumerate() {
+diff --git a/crates/owly-awdl/src/node.rs b/crates/owly-awdl/src/node.rs
+index 6958efe..1240f1a 100644
+--- a/crates/owly-awdl/src/node.rs
++++ b/crates/owly-awdl/src/node.rs
+@@ -629,7 +629,9 @@ impl Node {
+     ) {
+         let (known, valid) = match self.peers.get_mut(&src) {
+             Some(p) => {
+-                p.sent_us(now, frames.iter().flatten().map(|p| p.data.len()).sum());
++                for packet in frames.iter().flatten() {
++                    p.sent_us(now, packet);
++                }
+                 (true, p.valid)
+             }
+             None => (false, false),
+@@ -698,7 +700,10 @@ impl Node {
+                 self.stats.dropped_no_peer += 1;
+                 return;
+             };
+-            if self.cfg.echo_age_ms > 0 && peer.sends_bulk(now) {
++            if self.cfg.echo_age_ms > 0
++                && let Some((from, to, 0)) = packet.tcp()
++                && peer.sends_file(now, (to, from))
++            {
+                 packet.age_echo(self.cfg.echo_age_ms);
+             }
+             if self.unicast.len() == UNICAST_QUEUE {
+diff --git a/crates/owly-awdl/src/peer.rs b/crates/owly-awdl/src/peer.rs
+index 925fc0e..3de6e82 100644
+--- a/crates/owly-awdl/src/peer.rs
++++ b/crates/owly-awdl/src/peer.rs
+@@ -4,6 +4,7 @@ use alloc::string::String;
+ 
+ use crate::channel::Sequence;
+ use crate::election::Election;
++use crate::ip::Ipv6Packet;
+ use crate::tlv::{Advert, HtCapabilities, VhtCapabilities};
+ use crate::{MacAddr, Time};
+ 
+@@ -35,13 +36,22 @@ pub struct Peer {
+     /// It has sent a MIF and announced its version and device class: only
+     /// then is it a peer to talk to (AWDL-17).
+     pub valid: bool,
+-    /// The bytes it sent us without a pause of [`BULK_PAUSE_US`], and when
+-    /// the last of them came.
+-    inflow: (u64, Time),
++    /// The TCP connections that brought us data lately.
++    inflows: [Inflow; 4],
+ }
+ 
+-/// A peer that sent this much is sending a file, not a request. A pause this
+-/// long ends it: more than its radio is ever away from our channel.
++/// A TCP connection from a peer: its port and ours, the bytes it brought
++/// without a pause of [`BULK_PAUSE_US`], and when the last of them came.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct Inflow {
++    ports: (u16, u16),
++    bytes: u64,
++    at: Time,
++}
++
++/// A connection that brought this much brings a file, not a request. A pause
++/// this long ends it: more than its peer's radio is ever away from our
++/// channel.
+ const BULK: u64 = 256 * 1024;
+ const BULK_PAUSE_US: u64 = 3_000_000;
+ 
+@@ -55,17 +65,33 @@ pub struct PeerInfo {
+ }
+ 
+ impl Peer {
+-    /// Notes `bytes` of data from it.
+-    pub(crate) fn sent_us(&mut self, now: Time, bytes: usize) {
+-        if now.since(self.inflow.1) > BULK_PAUSE_US {
+-            self.inflow.0 = 0;
++    /// Notes the data in a packet from it.
++    pub(crate) fn sent_us(&mut self, now: Time, packet: &Ipv6Packet) {
++        let Some((from, to, bytes)) = packet.tcp().filter(|t| t.2 > 0) else {
++            return;
++        };
++        let ports = (from, to);
++        let known = self.inflows.iter().position(|f| f.ports == ports);
++        let oldest = || (0..self.inflows.len()).min_by_key(|&i| self.inflows[i].at);
++        let Some(i) = known.or_else(oldest) else {
++            return;
++        };
++        let f = &mut self.inflows[i];
++        if known.is_none() || now.since(f.at) > BULK_PAUSE_US {
++            f.bytes = 0;
+         }
+-        self.inflow = (self.inflow.0 + bytes as u64, now);
++        *f = Inflow {
++            ports,
++            bytes: f.bytes + bytes as u64,
++            at: now,
++        };
+     }
+ 
+-    /// Whether it's sending us a lot.
+-    pub fn sends_bulk(&self, now: Time) -> bool {
+-        self.inflow.0 >= BULK && now.since(self.inflow.1) <= BULK_PAUSE_US
++    /// Whether the connection between its port and ours brings us a file.
++    pub fn sends_file(&self, now: Time, ports: (u16, u16)) -> bool {
++        self.inflows
++            .iter()
++            .any(|f| f.ports == ports && f.bytes >= BULK && now.since(f.at) <= BULK_PAUSE_US)
+     }
+ 
+     pub fn new(mac: MacAddr, now: Time) -> Peer {
+@@ -85,7 +111,11 @@ impl Peer {
+             mif: false,
+             v2: false,
+             valid: false,
+-            inflow: (0, now),
++            inflows: [Inflow {
++                ports: (0, 0),
++                bytes: 0,
++                at: now,
++            }; 4],
+         }
+     }
+ 
+diff --git a/crates/owly-awdl/src/reorder.rs b/crates/owly-awdl/src/reorder.rs
+index 80a0b8f..a986119 100644
+--- a/crates/owly-awdl/src/reorder.rs
++++ b/crates/owly-awdl/src/reorder.rs
+@@ -221,7 +221,8 @@ mod tests {
+         fn push(&mut self, at: u64, seq: u16, retry: bool) -> Vec<u16> {
+             let mut ready = Vec::new();
+             let now = Time(at);
+-            self.r.push(now, seq, retry, seq, &mut ready, &mut self.counts);
++            self.r
++                .push(now, seq, retry, seq, &mut ready, &mut self.counts);
+             ready
+         }
+ 
+diff --git a/crates/owly-awdl/tests/node.rs b/crates/owly-awdl/tests/node.rs
+index 1a32a27..5055a28 100644
+--- a/crates/owly-awdl/tests/node.rs
++++ b/crates/owly-awdl/tests/node.rs
+@@ -831,7 +831,19 @@ fn a_wide_frame_is_as_long_as_the_peer_takes() {
+ /// A TCP segment between us and the phone, carrying timestamps that echo
+ /// 5000, and this much data.
+ fn segment(src: MacAddr, dst: MacAddr, payload: usize) -> Ipv6Packet {
++    segment_of(8770, src, dst, payload)
++}
++
++/// One of the connection to the phone's port `port`.
++fn segment_of(port: u16, src: MacAddr, dst: MacAddr, payload: usize) -> Ipv6Packet {
+     let mut seg = vec![0u8; 20];
++    let (ours, theirs) = (8771u16.to_be_bytes(), port.to_be_bytes());
++    let ports = if src == US {
++        [ours, theirs]
++    } else {
++        [theirs, ours]
++    };
++    seg[..4].copy_from_slice(ports.as_flattened());
+     seg[12] = 8 << 4;
+     seg[13] = 0x10;
+     seg.extend([1, 1, 8, 10, 0, 0, 0, 7]);
+@@ -848,7 +860,11 @@ fn segment(src: MacAddr, dst: MacAddr, payload: usize) -> Ipv6Packet {
+ 
+ /// What the ACK we send at `at` echoes once it's on the air.
+ fn echoed(n: &mut Node, at: Time) -> u32 {
+-    let ack = segment(US, PHONE, 0);
++    echoed_to(8770, n, at)
++}
++
++fn echoed_to(port: u16, n: &mut Node, at: Time) -> u32 {
++    let ack = segment_of(port, US, PHONE, 0);
+     let a: Vec<Action> = n
+         .handle(Input::Outbound {
+             now: at,
+@@ -884,7 +900,11 @@ fn a_peer_sending_a_file_is_echoed_older_timestamps() {
+             assert_eq!(echoed(&mut n, t), 5000);
+             for _ in 0..4 {
+                 t = t.plus(1_000_000);
+-                feed(&mut n, t, &phone_frame(subtype::PSF, &seq([149; SLOTS]), 0, 64));
++                feed(
++                    &mut n,
++                    t,
++                    &phone_frame(subtype::PSF, &seq([149; SLOTS]), 0, 64),
++                );
+             }
+         }
+         for _ in 0..300 {
+@@ -892,13 +912,26 @@ fn a_peer_sending_a_file_is_echoed_older_timestamps() {
+             t = t.plus(100);
+         }
+         assert_eq!(echoed(&mut n, t), 5000 - age);
++        assert_eq!(
++            echoed_to(8772, &mut n, t),
++            5000,
++            "only the file's connection"
++        );
+         // Its radio is away for this long at most.
+         t = t.plus(1_250_000);
+-        feed(&mut n, t, &phone_frame(subtype::PSF, &seq([149; SLOTS]), 0, 64));
++        feed(
++            &mut n,
++            t,
++            &phone_frame(subtype::PSF, &seq([149; SLOTS]), 0, 64),
++        );
+         assert_eq!(echoed(&mut n, t), 5000 - age);
+         for _ in 0..3 {
+             t = t.plus(1_000_000);
+-            feed(&mut n, t, &phone_frame(subtype::PSF, &seq([149; SLOTS]), 0, 64));
++            feed(
++                &mut n,
++                t,
++                &phone_frame(subtype::PSF, &seq([149; SLOTS]), 0, 64),
++            );
+         }
+         assert_eq!(echoed(&mut n, t), 5000, "the file is through");
+     }
+-- 
+2.50.1 (Apple Git-155)
+

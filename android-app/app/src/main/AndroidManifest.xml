@@ -86,21 +86,17 @@
             </intent-filter>
         </service>
 
-        <!-- Receives state & incoming Ask-mode notifications from airdropd + notification actions -->
+        <!-- State changes and incoming transfers from airdropctl (root), and the notification buttons -->
         <receiver
             android:name=".AirDropBroadcastReceiver"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="com.th0rgal.razrairdrop.ACTION_STATE_CHANGED" />
-                <action android:name="com.th0rgal.razrairdrop.ACTION_INCOMING_REQUEST" />
+                <action android:name="com.th0rgal.razrairdrop.ACTION_EVENT" />
                 <action android:name="com.th0rgal.razrairdrop.ACTION_ACCEPT_REQUEST" />
                 <action android:name="com.th0rgal.razrairdrop.ACTION_DECLINE_REQUEST" />
-                <action android:name="com.th0rgal.razrairdrop.ACTION_FILE_RECEIVED" />
-                <action android:name="com.th0rgal.razrairdrop.ACTION_LINK_RECEIVED" />
-                <!-- Dynamic Island demo/test: adb shell am broadcast -a ACTION_DEMO_ISLAND -e stage ask|transfer|done|hide -->
+                <!-- To look at the pill, as root: am broadcast -a ACTION_DEMO_ISLAND -e stage ask|transfer|done|hide -->
                 <action android:name="com.th0rgal.razrairdrop.ACTION_DEMO_ISLAND" />
-                <!-- Auto-mode receive progress from airdropd: stage=transfer|done|hide -->
-                <action android:name="com.th0rgal.razrairdrop.ACTION_TRANSFER_PROGRESS" />
             </intent-filter>
         </receiver>
 

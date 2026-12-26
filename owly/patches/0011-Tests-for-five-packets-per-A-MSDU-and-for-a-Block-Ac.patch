@@ -1,0 +1,248 @@
+From b58f89da23184e316b637dfdd453947d63674313 Mon Sep 17 00:00:00 2001
+From: shrimpapplepro <96687059+shrimpapplepro@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:01:22 +0800
+Subject: [PATCH 11/21] Tests for five packets per A-MSDU and for a Block Ack
+ session in order
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ crates/owly-awdl/src/node.rs    |  5 +-
+ crates/owly-awdl/src/reorder.rs | 25 +++++-----
+ crates/owly-awdl/tests/node.rs  | 87 ++++++++++++++++++++++++++++++---
+ 3 files changed, 94 insertions(+), 23 deletions(-)
+
+diff --git a/crates/owly-awdl/src/node.rs b/crates/owly-awdl/src/node.rs
+index 5cbdd10..9730a81 100644
+--- a/crates/owly-awdl/src/node.rs
++++ b/crates/owly-awdl/src/node.rs
+@@ -485,8 +485,7 @@ impl Node {
+         }
+     }
+ 
+-    /// Block Ack parameters: the traffic identifier in bits 2 to 5, the
+-    /// buffer size from bit 6 on.
++    /// Block Ack parameters have the traffic identifier in bits 2 to 5.
+     fn new_session(
+         &mut self,
+         now: Time,
+@@ -502,7 +501,7 @@ impl Node {
+             self.hand_on(now, src, left, out);
+         }
+         if self.reorder.len() < REORDERED {
+-            self.reorder.insert(key, Reorder::new(now, start, params >> 6));
++            self.reorder.insert(key, Reorder::new(now, start));
+         }
+     }
+ 
+diff --git a/crates/owly-awdl/src/reorder.rs b/crates/owly-awdl/src/reorder.rs
+index 0e8b26b..80a0b8f 100644
+--- a/crates/owly-awdl/src/reorder.rs
++++ b/crates/owly-awdl/src/reorder.rs
+@@ -12,10 +12,12 @@ use crate::Time;
+ 
+ /// Sequence numbers have 12 bits.
+ const MASK: u16 = 0x0fff;
+-/// The frames a peer may have on the way at most, unless its session says
+-/// more: when a later one arrives, it has given up on the first.
++/// The frames a peer may have on the way at most, as our answer to its
++/// ADDBA request says: when a later one arrives, it has given up on the
++/// first.
+ const WINDOW: u16 = 64;
+-const MAX_WINDOW: u16 = 256;
++/// How far back a repeat may be numbered.
++const NEAR: u16 = 256;
+ /// A frame that's still missing when its sender has been sending others for
+ /// this long won't come: the sender repeats it with its next frames.
+ const MISSING_US: u64 = 20_000;
+@@ -38,7 +40,6 @@ const RESTART: u8 = 4;
+ pub struct Reorder<T> {
+     /// The sequence number due.
+     next: u16,
+-    window: u16,
+     /// What has arrived from `next` on, and when; the first is missing
+     /// unless this is empty.
+     held: VecDeque<Option<(Time, T)>>,
+@@ -62,12 +63,10 @@ pub struct Counts {
+ }
+ 
+ impl<T> Reorder<T> {
+-    /// Starts with frame `next`; `buffer` is the Block Ack session's buffer
+-    /// size, 0 if it names none.
+-    pub fn new(now: Time, next: u16, buffer: u16) -> Reorder<T> {
++    /// Starts with frame `next`.
++    pub fn new(now: Time, next: u16) -> Reorder<T> {
+         Reorder {
+             next: next & MASK,
+-            window: buffer.clamp(WINDOW, MAX_WINDOW),
+             held: VecDeque::new(),
+             skipped: VecDeque::new(),
+             last: now,
+@@ -104,7 +103,7 @@ impl<T> Reorder<T> {
+                 return;
+             }
+             self.strays = if retry { 0 } else { self.strays + 1 };
+-            let near = MASK + 1 - ahead <= MAX_WINDOW;
++            let near = MASK + 1 - ahead <= NEAR;
+             if retry || near && self.strays < RESTART {
+                 counts.repeats += 1;
+                 return;
+@@ -113,8 +112,8 @@ impl<T> Reorder<T> {
+             ahead = 0;
+         }
+         self.strays = 0;
+-        if ahead >= self.window {
+-            self.move_to(seq.wrapping_sub(self.window - 1) & MASK, ready, counts);
++        if ahead >= WINDOW {
++            self.move_to(seq.wrapping_sub(WINDOW - 1) & MASK, ready, counts);
+             ahead = seq.wrapping_sub(self.next) & MASK;
+         }
+         let at = usize::from(ahead);
+@@ -179,7 +178,7 @@ impl<T> Reorder<T> {
+                 Some((_, f)) => ready.push(f),
+                 None => {
+                     counts.missing += 1;
+-                    if self.skipped.len() == usize::from(MAX_WINDOW) {
++                    if self.skipped.len() == usize::from(NEAR) {
+                         self.skipped.pop_front();
+                     }
+                     self.skipped.push_back(self.next);
+@@ -214,7 +213,7 @@ mod tests {
+     impl Test {
+         fn new(next: u16) -> Test {
+             Test {
+-                r: Reorder::new(Time(0), next, 64),
++                r: Reorder::new(Time(0), next),
+                 counts: Counts::default(),
+             }
+         }
+diff --git a/crates/owly-awdl/tests/node.rs b/crates/owly-awdl/tests/node.rs
+index d89b071..c18f21e 100644
+--- a/crates/owly-awdl/tests/node.rs
++++ b/crates/owly-awdl/tests/node.rs
+@@ -590,13 +590,14 @@ fn armed(actions: &[Action]) -> Time {
+ 
+ #[test]
+ fn packets_that_follow_each_other_fill_an_amsdu() {
++    // Five: a Mac drops packets between the fourth and the last.
+     let (mut n, t) = gathering();
+-    for i in 1..8 {
++    for i in 1..5 {
+         let a = host_sends(&mut n, t.plus(100 * u64::from(i)), i);
+         assert_eq!(unicast(&a), 0, "packet {i} waits for more");
+     }
+-    assert_eq!(unicast(&host_sends(&mut n, t.plus(800), 8)), 1);
+-    assert_eq!((n.stats().tx_unicast, n.stats().tx_amsdu), (9, 1));
++    assert_eq!(unicast(&host_sends(&mut n, t.plus(500), 5)), 1);
++    assert_eq!((n.stats().tx_unicast, n.stats().tx_amsdu), (6, 1));
+     assert_eq!(n.backlog(), 0);
+ }
+ 
+@@ -620,7 +621,7 @@ fn packets_that_come_together_share_frames_in_order() {
+     let s = seq([149; SLOTS]);
+     let pad = frame_from(PAD, subtype::MIF, &s, 400 + 4 * 14, 64);
+     feed(&mut n, t.plus(100), &pad);
+-    let packets: Vec<Ipv6Packet> = (1..=16)
++    let packets: Vec<Ipv6Packet> = (1..=10)
+         .map(|i| {
+             let to = if i % 2 == 0 { PAD } else { PHONE };
+             Ipv6Packet::echo_request(US, to, 7, i, b"together")
+@@ -645,12 +646,84 @@ fn packets_that_come_together_share_frames_in_order() {
+                 found.position(|w| w == p.data).expect("it's in there")
+             })
+             .collect();
+-        assert_eq!(places.len(), 8);
++        assert_eq!(places.len(), 5);
+         assert!(places.is_sorted(), "{places:?}");
+     }
+     assert_eq!(n.backlog(), 0);
+ }
+ 
++/// A frame `number` of the phone's, marked as a repeat or not, in a Block
++/// Ack session, holding one packet with that identifier.
++fn session_frame(number: u16, retry: bool) -> Vec<u8> {
++    let p = Ipv6Packet::echo_request(PHONE, US, 7, number, b"in a session");
++    let mut f = frame::qos_data_frame(PHONE, US, number, number, &p.data);
++    f[1] |= if retry { 0x08 } else { 0 };
++    f
++}
++
++/// The numbers of the packets handed to the IP stack.
++fn delivered(actions: &[Action]) -> Vec<u16> {
++    let number = |p: &Ipv6Packet| u16::from_be_bytes([p.data[46], p.data[47]]);
++    actions
++        .iter()
++        .filter_map(|a| match a {
++            Action::Deliver(p) => Some(number(p)),
++            _ => None,
++        })
++        .collect()
++}
++
++#[test]
++fn a_block_ack_session_is_handed_on_in_order() {
++    let radio = RadioConstraints {
++        channel: Channel(149),
++        presence: Presence::Fixed,
++    };
++    let mut cfg = Config::new(US, "owly", radio);
++    cfg.accept_addba = true;
++    let mut n = Node::new(cfg, START);
++    let t = meet(&mut n, &seq([149; SLOTS])).plus(20_000);
++    let mut addba = Vec::new();
++    frame::put_header(&mut addba, frame::fc::ACTION, US, PHONE, 3);
++    addba.extend([3, 0, 9]);
++    addba.extend((256u16 << 6 | 0x0003).to_le_bytes());
++    addba.extend([0, 0]);
++    addba.extend((100u16 << 4).to_le_bytes());
++    let a = feed(&mut n, t, &addba);
++    assert_eq!(unicast(&a), 1, "an answer");
++
++    // The first was damaged, and comes again after two others.
++    let mut got = Vec::new();
++    for (number, retry) in [(101, false), (102, false), (100, true), (101, true)] {
++        got.extend(delivered(&feed(&mut n, t, &session_frame(number, retry))));
++    }
++    assert_eq!(got, [100, 101, 102]);
++
++    // The phone gives up on 103, and says so.
++    assert_eq!(delivered(&feed(&mut n, t, &session_frame(104, false))), []);
++    let mut bar = vec![0x84, 0, 0, 0];
++    bar.extend(US.0);
++    bar.extend(PHONE.0);
++    bar.extend([0x04, 0]);
++    bar.extend((104u16 << 4).to_le_bytes());
++    assert_eq!(delivered(&feed(&mut n, t, &bar)), [104]);
++
++    // It falls silent instead: the timer sees to it.
++    let a = feed(&mut n, t, &session_frame(106, false));
++    assert_eq!(delivered(&a), []);
++    let mut now = armed(&a);
++    let mut got = Vec::new();
++    while now.since(t) <= 700_000 {
++        assert_eq!(got, [], "before its time");
++        let a = tick(&mut n, now);
++        got = delivered(&a);
++        now = armed(&a);
++    }
++    assert_eq!(got, [106]);
++    let o = n.stats().order;
++    assert_eq!((o.late, o.missing, o.repeats), (1, 2, 1));
++}
++
+ #[test]
+ fn a_packet_after_a_pause_waits_for_none() {
+     let (mut n, t) = gathering();
+@@ -721,8 +794,8 @@ fn only_a_near_peer_on_80_mhz_gets_the_wide_rate() {
+ #[test]
+ fn a_wide_frame_is_as_long_as_the_peer_takes() {
+     // The most a VHT peer receives in one frame, by its capabilities, and
+-    // how many full packets of awdl0's fit in it.
+-    for (info, limit, packets) in [(0, 3895, 2), (1, 7991, 5), (2, 11454, 7)] {
++    // how many full packets of awdl0's go in it: five, if more would fit.
++    for (info, limit, packets) in [(0, 3895, 2), (1, 7991, 5), (2, 11454, 5)] {
+         let radio = RadioConstraints {
+             channel: Channel(149),
+             presence: Presence::Fixed,
+-- 
+2.50.1 (Apple Git-155)
+

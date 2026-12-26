@@ -1,0 +1,1184 @@
+From c3daa3c21d12c13299fee68316c2b518c70215ac Mon Sep 17 00:00:00 2001
+From: shrimpapplepro <96687059+shrimpapplepro@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:23:47 +0800
+Subject: [PATCH 16/21] JSON events for sending, and for how far a transfer is
+
+owly send --json reports the receiver, the answer, the progress and how it
+ended. Progress counts what the receiver has acknowledged: over a radio the
+socket's buffer holds seconds of it. The wait for the final response starts
+once everything has arrived.
+
+owly receive --json reports progress, the sender's address and the size, and
+announces to new peers and withdraws its mDNS service as the text mode does.
+A transfer whose sender leaves after it was accepted is reported as failed;
+nothing was said about it before.
+
+--ask-timeout sets how long a request waits for an answer. Sending waits for
+45 s, as Apple's senders do.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ crates/owly-airdrop/src/driver/receiver.rs |  71 +++++--
+ crates/owly-airdrop/src/driver/sender.rs   | 143 +++++++++++--
+ crates/owly-airdrop/src/driver/staging.rs  |   5 +-
+ crates/owly-airdrop/src/proto/sender.rs    |   5 +-
+ crates/owly-airdrop/tests/loopback.rs      |  69 ++++++-
+ crates/owly-cli/src/airdrop.rs             | 223 ++++++++++++++-------
+ crates/owly-cli/src/json.rs                |  63 +++++-
+ crates/owly-cli/src/main.rs                |   2 +
+ crates/owly-radio/src/native.rs            |  11 +-
+ docs/cli-json.md                           |  28 ++-
+ 10 files changed, 496 insertions(+), 124 deletions(-)
+
+diff --git a/crates/owly-airdrop/src/driver/receiver.rs b/crates/owly-airdrop/src/driver/receiver.rs
+index f9583f8..0af542e 100644
+--- a/crates/owly-airdrop/src/driver/receiver.rs
++++ b/crates/owly-airdrop/src/driver/receiver.rs
+@@ -33,6 +33,8 @@ const MAX_PER_PEER: usize = 4;
+ /// abort a valid 256 KB–50 MB transfer with BrokenPipeError (UP-PERF-1).
+ const MIN_UPLOAD_BYTES: u64 = 4 << 10;
+ const RATE_WINDOW: Duration = Duration::from_secs(120);
++/// The frontend hears about a running upload at most this often.
++const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+ 
+ #[derive(Debug, Clone)]
+ pub struct Options {
+@@ -91,10 +93,16 @@ pub enum ReceiverEvent {
+         id: u64,
+         urls: Vec<String>,
+     },
++    /// This much of an accepted transfer's files has arrived.
++    Progress {
++        id: u64,
++        bytes: u64,
++    },
+     Received {
+         id: u64,
+         paths: Vec<PathBuf>,
+     },
++    /// An accepted transfer didn't make it.
+     Failed {
+         id: u64,
+         reason: String,
+@@ -269,6 +277,23 @@ impl Receiver {
+     }
+ }
+ 
++/// An accepted transfer, until its result is reported. A connection can end
++/// in many ways before that: the sender walks off, say, and nothing comes for
++/// a minute. The frontend hears of it whichever it is.
++struct Accepted {
++    events: mpsc::Sender<ReceiverEvent>,
++    id: Option<u64>,
++}
++
++impl Drop for Accepted {
++    fn drop(&mut self) {
++        if let Some(id) = self.id {
++            let reason = "the sender left".into();
++            let _ = self.events.try_send(ReceiverEvent::Failed { id, reason });
++        }
++    }
++}
++
+ /// The request or status line, for the debug log. The peer's bytes, so
+ /// escaped (SEC-4).
+ fn first_line(bytes: &[u8]) -> String {
+@@ -304,6 +329,12 @@ impl Task {
+         let mut idle = Instant::now() + idle_timeout;
+         let mut answer: Option<oneshot::Receiver<Answer>> = None;
+         let mut staging: Option<Staging> = None;
++        let mut accepted = Accepted {
++            events: self.events.clone(),
++            id: None,
++        };
++        // Bytes of files that have arrived, and when that was last told.
++        let mut arrived = (0u64, Instant::now());
+         let mut id = 0;
+         let mut eof = false;
+         // Upload bytes in the current rate window, and when it ends.
+@@ -365,37 +396,46 @@ impl Task {
+                         let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
+                     }
+                     Event::Urls(urls) => {
++                        accepted.id = None;
+                         let _ = self.events.send(ReceiverEvent::Urls { id, urls }).await;
+                     }
+                     Event::UploadStarted => match Staging::new(&self.options.destination).await {
+                         Ok(s) => {
+                             staging = Some(s);
+                             window = (0, Instant::now() + RATE_WINDOW);
++                            arrived = (0, Instant::now());
+                         }
+-                        Err(e) => return self.fail(&mut tls, id, e).await,
++                        Err(e) => return self.fail(&mut tls, &mut accepted, e).await,
+                     },
+                     Event::CreateDir(path) => {
+                         if let Err(e) = staging.as_mut().unwrap().create_dir(&path).await {
+-                            return self.fail(&mut tls, id, e).await;
++                            return self.fail(&mut tls, &mut accepted, e).await;
+                         }
+                     }
+                     Event::CreateFile(path) => {
+                         if let Err(e) = staging.as_mut().unwrap().create_file(&path).await {
+-                            return self.fail(&mut tls, id, e).await;
++                            return self.fail(&mut tls, &mut accepted, e).await;
+                         }
+                     }
+                     Event::Data(data) => {
+                         if let Err(e) = staging.as_mut().unwrap().write(&data).await {
+-                            return self.fail(&mut tls, id, e).await;
++                            return self.fail(&mut tls, &mut accepted, e).await;
++                        }
++                        arrived.0 += data.len() as u64;
++                        if arrived.1.elapsed() >= PROGRESS_EVERY {
++                            arrived.1 = Instant::now();
++                            let bytes = arrived.0;
++                            let _ = self.events.try_send(ReceiverEvent::Progress { id, bytes });
+                         }
+                     }
+                     Event::EndFile => {
+                         if let Err(e) = staging.as_mut().unwrap().end_file().await {
+-                            return self.fail(&mut tls, id, e).await;
++                            return self.fail(&mut tls, &mut accepted, e).await;
+                         }
+                     }
+                     Event::UploadComplete => {
+                         held.update(|s| s.busy = false);
++                        accepted.id = None;
+                         let result = staging.take().unwrap().finish().await;
+                         conn.finish_upload(result.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+                         let event = match result {
+@@ -410,6 +450,7 @@ impl Task {
+                     Event::UploadFailed(reason) => {
+                         // Dropping staging removes it and everything in it.
+                         staging = None;
++                        accepted.id = None;
+                         held.update(|s| s.busy = false);
+                         let _ = self.events.send(ReceiverEvent::Failed { id, reason }).await;
+                     }
+@@ -439,7 +480,7 @@ impl Task {
+                                 if now >= window.1 {
+                                     if window.0 < MIN_UPLOAD_BYTES {
+                                         let e = io::Error::new(io::ErrorKind::TimedOut, "upload too slow");
+-                                        return self.fail(&mut tls, id, e).await;
++                                        return self.fail(&mut tls, &mut accepted, e).await;
+                                     }
+                                     window = (0, now + RATE_WINDOW);
+                                 }
+@@ -452,7 +493,7 @@ impl Task {
+                             if prompting {
+                                 let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
+                             }
+-                            if staging.is_some() {
++                            if accepted.id.take().is_some() {
+                                 let _ = self.events.send(ReceiverEvent::Failed { id, reason: e.to_string() }).await;
+                             }
+                             return Err(e);
+@@ -476,6 +517,8 @@ impl Task {
+                     let reply = reply.unwrap_or(Answer::Decline);
+                     if reply == Answer::Decline {
+                         held.update(|s| s.busy = false);
++                    } else {
++                        accepted.id = Some(id);
+                     }
+                     conn.answer(reply);
+                     // The prompt's time doesn't count: the sender gets the
+@@ -489,9 +532,10 @@ impl Task {
+     async fn fail<S: AsyncWriteExt + Unpin>(
+         &self,
+         tls: &mut S,
+-        id: u64,
++        accepted: &mut Accepted,
+         e: io::Error,
+     ) -> io::Result<()> {
++        let id = accepted.id.take();
+         let _ = tls
+             .write_all(&crate::proto::http::response(
+                 500,
+@@ -501,13 +545,10 @@ impl Task {
+             .await;
+         let _ = tls.flush().await;
+         let _ = tls.shutdown().await;
+-        let _ = self
+-            .events
+-            .send(ReceiverEvent::Failed {
+-                id,
+-                reason: e.to_string(),
+-            })
+-            .await;
++        if let Some(id) = id {
++            let reason = e.to_string();
++            let _ = self.events.send(ReceiverEvent::Failed { id, reason }).await;
++        }
+         Err(e)
+     }
+ }
+diff --git a/crates/owly-airdrop/src/driver/sender.rs b/crates/owly-airdrop/src/driver/sender.rs
+index 6d3a35f..3fa738f 100644
+--- a/crates/owly-airdrop/src/driver/sender.rs
++++ b/crates/owly-airdrop/src/driver/sender.rs
+@@ -38,6 +38,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+ /// ahead of the network.
+ const UPLOAD_PIECE: usize = 128 << 10;
+ const UPLOAD_AHEAD: usize = 8;
++/// How often to look how far the receiver is, once all of it is written.
++const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+ 
+ /// What to send.
+ #[derive(Debug, Clone)]
+@@ -46,7 +48,9 @@ pub enum Payload {
+     Urls(Vec<String>),
+ }
+ 
+-/// Upload progress, in bytes of the files.
++/// Upload progress, in bytes of the files. `sent` is what has arrived, as far
++/// as the receiver has acknowledged it: a socket's buffer can hold seconds of
++/// it.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Progress {
+     pub sent: u64,
+@@ -136,9 +140,12 @@ impl Sender {
+         let mut transfer = Transfer::new(&self.config, &transfer_id, &offer, body);
+ 
+         let mut tls = self.connect(addr).await?;
++        let way = Way::of(tls.get_ref().0);
+         let mut buf = vec![0; 64 << 10]; // UP-PERF-1: bumped from 16 KiB
+         let mut timer: Option<Instant> = None;
+         let mut eof = false;
++        // Once all is written: how much of it hadn't arrived by the last look.
++        let mut rest: Option<(Written, u64)> = None;
+         loop {
+             while let Some(action) = transfer.poll() {
+                 match action {
+@@ -157,8 +164,12 @@ impl Sender {
+                     }
+                     Action::SendUpload(head) => {
+                         let share = share.take().expect("one upload, of a file share");
+-                        match upload(&mut tls, &head, share, compressor, events.as_ref()).await {
+-                            Ok(()) => transfer.upload_sent(),
++                        let events = events.as_ref();
++                        match upload(&mut tls, &head, share, compressor, &way, events).await {
++                            Ok(written) => {
++                                rest = Some((written, way.unacknowledged()));
++                                transfer.upload_sent();
++                            }
+                             // Dropped without its last chunk, so the
+                             // receiver knows it doesn't have it all.
+                             Err(UploadError::Files(e)) => return Err(e),
+@@ -188,6 +199,19 @@ impl Sender {
+                     timer = None;
+                     transfer.timeout();
+                 }
++                () = tokio::time::sleep(PROGRESS_EVERY), if rest.is_some() => {
++                    let (written, before) = rest.as_mut().unwrap();
++                    let left = way.unacknowledged();
++                    if left < *before {
++                        // It's still coming in: the wait for the response
++                        // starts when all of it is there.
++                        *before = left;
++                        timer = Some(Instant::now() + sender::UPLOAD_RESPONSE_TIMEOUT);
++                        written.report(left, events.as_ref());
++                    } else if left == 0 {
++                        rest = None;
++                    }
++                }
+             }
+         }
+     }
+@@ -211,6 +235,68 @@ async fn read_response<S: AsyncReadExt + Unpin>(stream: &mut S) -> io::Result<se
+     }
+ }
+ 
++/// The connection's way to the receiver, to see how much is still on it.
++struct Way(#[cfg(target_os = "linux")] std::os::fd::RawFd);
++
++impl Way {
++    #[cfg(target_os = "linux")]
++    fn of(stream: &TcpStream) -> Self {
++        Way(std::os::fd::AsRawFd::as_raw_fd(stream))
++    }
++
++    /// Bytes written to the socket that the receiver hasn't acknowledged.
++    #[cfg(target_os = "linux")]
++    #[allow(unsafe_code)]
++    fn unacknowledged(&self) -> u64 {
++        let mut n: nix::libc::c_int = 0;
++        // SAFETY: the request (SIOCOUTQ) writes one int. A descriptor that
++        // has been closed only makes it fail.
++        let r = unsafe { nix::libc::ioctl(self.0, nix::libc::TIOCOUTQ as _, &mut n) };
++        if r == 0 { n.max(0) as u64 } else { 0 }
++    }
++
++    #[cfg(not(target_os = "linux"))]
++    fn of(_: &TcpStream) -> Self {
++        Way()
++    }
++
++    #[cfg(not(target_os = "linux"))]
++    fn unacknowledged(&self) -> u64 {
++        0
++    }
++
++    #[cfg(test)]
++    fn nowhere() -> Self {
++        Way(
++            #[cfg(target_os = "linux")]
++            -1,
++        )
++    }
++}
++
++/// How much of an upload has been written.
++struct Written {
++    /// Of the request's body.
++    body: u64,
++    /// Of the files, which are smaller or larger than what they became.
++    files: u64,
++    /// The files' whole size.
++    total: u64,
++}
++
++impl Written {
++    fn report(&self, unacknowledged: u64, events: Option<&mpsc::UnboundedSender<Event>>) {
++        let Some(events) = events else {
++            return;
++        };
++        let arrived = self.body.saturating_sub(unacknowledged) as f64 / self.body.max(1) as f64;
++        let _ = events.send(Event::Progress(Progress {
++            sent: (self.files as f64 * arrived) as u64,
++            total: self.total,
++        }));
++    }
++}
++
+ /// Why an upload stopped.
+ #[derive(Debug)]
+ enum UploadError {
+@@ -227,9 +313,14 @@ async fn upload<S: AsyncWriteExt + Unpin>(
+     head: &[u8],
+     share: Share,
+     compressor: Compressor,
++    way: &Way,
+     events: Option<&mpsc::UnboundedSender<Event>>,
+-) -> Result<(), UploadError> {
+-    let total = share.size;
++) -> Result<Written, UploadError> {
++    let mut written = Written {
++        body: 0,
++        files: 0,
++        total: share.size,
++    };
+     let (pieces, mut ready) = mpsc::channel::<(Vec<u8>, u64)>(UPLOAD_AHEAD);
+     // Ends by itself when `ready` is dropped: nobody takes its pieces.
+     let archive = tokio::task::spawn_blocking(move || {
+@@ -240,17 +331,14 @@ async fn upload<S: AsyncWriteExt + Unpin>(
+         })
+     });
+     write(stream, head).await.map_err(UploadError::Receiver)?;
+-    let progress = |sent| {
+-        if let Some(events) = events {
+-            let _ = events.send(Event::Progress(Progress { sent, total }));
+-        }
+-    };
+     let mut last = (Vec::new(), 0);
+     while let Some(next) = ready.recv().await {
+         let (chunk, sent) = std::mem::replace(&mut last, next);
+         if !chunk.is_empty() {
+             write(stream, &chunk).await.map_err(UploadError::Receiver)?;
+-            progress(sent);
++            written.body += chunk.len() as u64;
++            written.files = sent;
++            written.report(way.unacknowledged(), events);
+         }
+     }
+     archive
+@@ -263,8 +351,10 @@ async fn upload<S: AsyncWriteExt + Unpin>(
+     let (mut chunk, sent) = last;
+     chunk.extend(http::chunk(&[]));
+     write(stream, &chunk).await.map_err(UploadError::Receiver)?;
+-    progress(sent);
+-    Ok(())
++    written.body += chunk.len() as u64;
++    written.files = sent;
++    written.report(way.unacknowledged(), events);
++    Ok(written)
+ }
+ 
+ /// Writes and flushes `bytes`, failing if the receiver stalls.
+@@ -520,13 +610,20 @@ mod tests {
+     async fn uploaded(
+         share: Share,
+         compressor: Compressor,
+-    ) -> (Vec<u8>, Vec<Event>, Result<(), UploadError>) {
++    ) -> (Vec<u8>, Vec<Event>, Result<Written, UploadError>) {
+         let (mut ours, mut theirs) = tokio::io::duplex(4096);
+         let (events, mut reported) = mpsc::unbounded_channel();
+-        let send =
+-            tokio::spawn(
+-                async move { upload(&mut ours, b"", share, compressor, Some(&events)).await },
+-            );
++        let send = tokio::spawn(async move {
++            upload(
++                &mut ours,
++                b"",
++                share,
++                compressor,
++                &Way::nowhere(),
++                Some(&events),
++            )
++            .await
++        });
+         let mut body = Vec::new();
+         theirs.read_to_end(&mut body).await.unwrap();
+         let result = send.await.unwrap();
+@@ -618,7 +715,15 @@ mod tests {
+         let share = Share::new(std::slice::from_ref(&path)).unwrap();
+         let (mut ours, theirs) = tokio::io::duplex(1024);
+         drop(theirs);
+-        let result = upload(&mut ours, b"head", share, Compressor::Gzip, None).await;
++        let result = upload(
++            &mut ours,
++            b"head",
++            share,
++            Compressor::Gzip,
++            &Way::nowhere(),
++            None,
++        )
++        .await;
+         assert!(matches!(result, Err(UploadError::Receiver(_))));
+     }
+ 
+diff --git a/crates/owly-airdrop/src/driver/staging.rs b/crates/owly-airdrop/src/driver/staging.rs
+index 2a0b523..48cb5ee 100644
+--- a/crates/owly-airdrop/src/driver/staging.rs
++++ b/crates/owly-airdrop/src/driver/staging.rs
+@@ -165,7 +165,10 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+             Some(nix::libc::EINVAL | nix::libc::ENOSYS | nix::libc::EOPNOTSUPP) => {
+                 // Android MediaProvider FUSE (/sdcard) rejects FUSE_RENAME2 with EINVAL.
+                 if std::fs::symlink_metadata(to).is_ok() {
+-                    Err(io::Error::new(io::ErrorKind::AlreadyExists, "destination exists"))
++                    Err(io::Error::new(
++                        io::ErrorKind::AlreadyExists,
++                        "destination exists",
++                    ))
+                 } else {
+                     std::fs::rename(from, to)
+                 }
+diff --git a/crates/owly-airdrop/src/proto/sender.rs b/crates/owly-airdrop/src/proto/sender.rs
+index 85b9c9e..0db8208 100644
+--- a/crates/owly-airdrop/src/proto/sender.rs
++++ b/crates/owly-airdrop/src/proto/sender.rs
+@@ -14,8 +14,9 @@ use super::http::{self, BodyDecoder, ResponseHead};
+ use super::messages::{AskRequest, DiscoverRequest, DiscoverResponse, Offer};
+ use super::plist;
+ 
+-/// ASK-2a: longer than the receiver's 15 s, so a slow user isn't cut off.
+-pub const ASK_TIMEOUT: Duration = Duration::from_secs(20);
++/// ASK-2a: as long as Apple's senders wait. Some receivers keep the prompt up
++/// for as long as the sender does.
++pub const ASK_TIMEOUT: Duration = Duration::from_secs(45);
+ 
+ /// How long to wait for the `/Upload` response once the body is sent.
+ pub const UPLOAD_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+diff --git a/crates/owly-airdrop/tests/loopback.rs b/crates/owly-airdrop/tests/loopback.rs
+index 8f08d9f..340cc82 100644
+--- a/crates/owly-airdrop/tests/loopback.rs
++++ b/crates/owly-airdrop/tests/loopback.rs
+@@ -318,7 +318,7 @@ veth_test! {
+             .unwrap();
+         assert_eq!(outcome, Outcome::Declined);
+         let waited = started.elapsed();
+-        assert!(waited > Duration::from_secs(15) && waited < Duration::from_secs(30), "{waited:?}");
++        assert!(waited > Duration::from_secs(40) && waited < Duration::from_secs(60), "{waited:?}");
+     }
+ }
+ 
+@@ -797,3 +797,70 @@ veth_test! {
+         assert_eq!(r.files().len(), 7);
+     }
+ }
++
++/// The events until a transfer's end, and that nothing follows it.
++async fn until_the_end(r: &mut Running) -> Vec<ReceiverEvent> {
++    let mut all = Vec::new();
++    loop {
++        let event = r.next(10).await;
++        let end = matches!(
++            event,
++            ReceiverEvent::Failed { .. } | ReceiverEvent::Received { .. }
++        );
++        all.push(event);
++        if end {
++            break;
++        }
++    }
++    let more = tokio::time::timeout(Duration::from_secs(2), r.events.recv()).await;
++    assert!(more.is_err(), "after the end: {more:?}");
++    all
++}
++
++// spec: SEC-8, UP-9. The frontend would otherwise show it as running for good.
++veth_test! {
++    async fn an_accepted_transfer_that_stops_is_reported_once(veth: Veth) {
++        let mut r = receiver_with(&veth, config(), |o| o.idle_timeout = Duration::from_secs(1)).await;
++        let body = archive(&[(entry("./x", 0o100644, 1), b"x")]);
++        let started = &upload(ID, "application/x-cpio", &body);
++        let started = &started[..started.len() - body.len() / 2];
++        // The sender says nothing more, or its connection ends; before the
++        // upload, or in the middle of it.
++        for (sent, leaves) in [(&[][..], false), (&[][..], true), (started, false), (started, true)] {
++            let mut c = connect(&veth).await;
++            ask_accepted(&mut c, &mut r, &ask_for("x", ID)).await;
++            c.send(sent).await;
++            let c = if leaves { drop(c); None } else { Some(c) };
++            let events = until_the_end(&mut r).await;
++            assert!(matches!(events.last(), Some(ReceiverEvent::Failed { .. })), "{events:?}");
++            drop(c);
++            assert_untouched(&r);
++        }
++        still_serving(&veth).await;
++    }
++}
++
++veth_test! {
++    async fn an_upload_reports_how_far_it_is(veth: Veth) {
++        let mut r = receiver(&veth, config()).await;
++        let mut c = connect(&veth).await;
++        ask_accepted(&mut c, &mut r, &ask_for("x", ID)).await;
++        let data: Vec<u8> = (0..400_000u32).flat_map(|n| (n.wrapping_mul(2_654_435_761)).to_le_bytes()).collect();
++        let request = upload(ID, "application/x-cpio", &archive(&[(entry("./x", 0o100644, data.len() as u64), &data)]));
++        for part in request.chunks(request.len() / 4 + 1) {
++            c.send(part).await;
++            tokio::time::sleep(Duration::from_millis(300)).await;
++        }
++        assert_eq!(c.response().await.unwrap().status, 200);
++        let mut so_far = 0;
++        let events = until_the_end(&mut r).await;
++        for event in &events[..events.len() - 1] {
++            let ReceiverEvent::Progress { bytes, .. } = event else { panic!("{event:?}") };
++            assert!(*bytes > so_far && *bytes <= data.len() as u64, "{events:?}");
++            so_far = *bytes;
++        }
++        assert!(events.len() >= 3, "{events:?}");
++        assert!(matches!(events.last(), Some(ReceiverEvent::Received { .. })));
++        assert!(r.files() == [("x".to_string(), data)]);
++    }
++}
+diff --git a/crates/owly-cli/src/airdrop.rs b/crates/owly-cli/src/airdrop.rs
+index a36fa1e..0464d3c 100644
+--- a/crates/owly-cli/src/airdrop.rs
++++ b/crates/owly-cli/src/airdrop.rs
+@@ -24,7 +24,7 @@ use owly_airdrop::driver::tls::Identity;
+ use owly_airdrop::proto::ble::Advert;
+ use owly_airdrop::proto::mdns::{self, BrowseEvent, RECEIVER_FLAGS, SUPPORTS_DVZIP, Service};
+ use owly_airdrop::proto::messages::Offer;
+-use owly_airdrop::proto::receiver::Config;
++use owly_airdrop::proto::receiver::{self, Config};
+ use owly_airdrop::proto::sender::{self, Outcome};
+ use owly_awdl::MacAddr;
+ use owly_radio::radio::Announce;
+@@ -32,7 +32,7 @@ use owlyd::api::{self, LinkInfo, RadioProxy};
+ use tokio::io::AsyncBufReadExt;
+ 
+ use crate::bluez::{BluezAdvertiser, Registration};
+-use crate::json::{self, Event as JsonEvent};
++use crate::json::{self, Event as JsonEvent, SendEvent};
+ 
+ /// Where an AWDL peer with no mDNS is tried (DISC-5): Apple's receivers listen
+ /// on the first (MDNS-1), omdrop's on Linux on [`RECEIVE_PORT`].
+@@ -80,6 +80,10 @@ pub struct ReceiveArgs {
+     /// Accept every request without asking (ASK-3).
+     #[arg(long)]
+     accept: bool,
++    /// How many seconds a request waits for an answer (ASK-2). Apple's
++    /// senders give up after about 45.
++    #[arg(long, default_value_t = receiver::ASK_TIMEOUT.as_secs())]
++    ask_timeout: u64,
+     /// Don't announce over mDNS, for when another responder does.
+     #[arg(long)]
+     no_mdns: bool,
+@@ -109,6 +113,9 @@ pub struct BrowseArgs {
+ 
+ #[derive(clap::Args)]
+ pub struct SendArgs {
++    /// Emit JSON Lines events: the receiver, how far it is, and how it ended.
++    #[arg(long)]
++    json: bool,
+     #[command(flatten)]
+     on: On,
+     /// The receiver: its name, service ID or AWDL address. The first one
+@@ -184,14 +191,7 @@ pub async fn browse(bus: Option<&str>, args: BrowseArgs) -> Result<ExitCode, Str
+         let show = |r: &Listed| {
+             if seen.borrow_mut().insert(r.addr) {
+                 if args.json {
+-                    if let Err(e) = json::write_event(
+-                        &mut io::stdout(),
+-                        &JsonEvent::Receiver {
+-                            id: r.instance.clone(),
+-                            name: r.name.clone(),
+-                            address: r.addr.to_string(),
+-                        },
+-                    ) {
++                    if let Err(e) = json::write_event(&mut io::stdout(), &r.event()) {
+                         *output_error.borrow_mut() = Some(e);
+                     }
+                 } else {
+@@ -223,11 +223,24 @@ pub async fn browse(bus: Option<&str>, args: BrowseArgs) -> Result<ExitCode, Str
+ 
+ /// `owly send`.
+ pub async fn send(bus: Option<&str>, args: SendArgs) -> Result<ExitCode, String> {
+-    send_inner(bus, args).await.map_err(|e| e.to_string())
++    let json = args.json;
++    async {
++        match send_inner(bus, args).await {
++            Err(e) if json => {
++                let reason = e.to_string();
++                json::write_event(&mut io::stdout(), &SendEvent::Failed { reason })?;
++                Ok(ExitCode::from(2))
++            }
++            result => result,
++        }
++    }
++    .await
++    .map_err(|e: io::Error| e.to_string())
+ }
+ 
+ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+     let SendArgs {
++        json,
+         on,
+         to,
+         mac,
+@@ -286,21 +299,32 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+         }
+     };
+     eprintln!("sending to {:?} at {}", target.name, target.addr);
+-    let (events, mut updates) = tokio::sync::mpsc::unbounded_channel();
+-    let printer = tokio::spawn(async move {
+-        while let Some(event) = updates.recv().await {
+-            match event {
+-                Event::Accepted => eprintln!("accepted"),
+-                Event::Progress(p) => eprint!("\r{} / {} bytes", p.sent, p.total),
+-            }
+-        }
+-        eprintln!();
+-    });
+-    let outcome = sender
+-        .send(target.addr, &payload, target.flags, Some(events))
+-        .await?;
+-    let _ = printer.await;
+-    Ok(match outcome {
++    let (events, updates) = tokio::sync::mpsc::unbounded_channel();
++    let asked = std::time::Instant::now();
++    let sending = sender.send(target.addr, &payload, target.flags, Some(events));
++    if json {
++        json::write_event(&mut io::stdout(), &target.event())?;
++        let (outcome, told) = tokio::join!(sending, report(updates));
++        told?;
++        let end = match outcome {
++            Ok(Outcome::Delivered) => SendEvent::Delivered,
++            Ok(Outcome::Declined) => SendEvent::Declined {
++                unanswered: asked.elapsed() >= sender::ASK_TIMEOUT,
++            },
++            Ok(Outcome::Failed(reason)) => SendEvent::Failed { reason },
++            Err(e) => SendEvent::Failed {
++                reason: e.to_string(),
++            },
++        };
++        json::write_event(&mut io::stdout(), &end)?;
++        return Ok(match end {
++            SendEvent::Delivered => ExitCode::SUCCESS,
++            SendEvent::Declined { .. } => ExitCode::from(1),
++            _ => ExitCode::from(2),
++        });
++    }
++    let (outcome, ()) = tokio::join!(sending, print_progress(updates));
++    Ok(match outcome? {
+         Outcome::Delivered => {
+             println!("delivered");
+             ExitCode::SUCCESS
+@@ -316,6 +340,40 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+     })
+ }
+ 
++async fn print_progress(mut updates: tokio::sync::mpsc::UnboundedReceiver<Event>) {
++    while let Some(event) = updates.recv().await {
++        match event {
++            Event::Accepted => eprintln!("accepted"),
++            Event::Progress(p) => eprint!("\r{} / {} bytes", p.sent, p.total),
++        }
++    }
++    eprintln!();
++}
++
++/// `owly send --json`'s events until the transfer's end, with its progress at
++/// most every quarter of a second.
++async fn report(mut updates: tokio::sync::mpsc::UnboundedReceiver<Event>) -> io::Result<()> {
++    const PROGRESS_EVERY: Duration = Duration::from_millis(250);
++    let mut last: Option<std::time::Instant> = None;
++    while let Some(event) = updates.recv().await {
++        let event = match event {
++            Event::Accepted => SendEvent::Accepted,
++            Event::Progress(p) => {
++                if last.is_some_and(|t| t.elapsed() < PROGRESS_EVERY) {
++                    continue;
++                }
++                last = Some(std::time::Instant::now());
++                SendEvent::Progress {
++                    bytes: p.sent,
++                    total: p.total,
++                }
++            }
++        };
++        json::write_event(&mut io::stdout(), &event)?;
++    }
++    Ok(())
++}
++
+ struct Interface {
+     name: String,
+     index: u32,
+@@ -736,6 +794,16 @@ struct Listed {
+     flags: u32,
+ }
+ 
++impl Listed {
++    fn event(&self) -> JsonEvent {
++        JsonEvent::Receiver {
++            id: self.instance.clone(),
++            name: self.name.clone(),
++            address: self.addr.to_string(),
++        }
++    }
++}
++
+ /// BROWSING and DISCOVERING (§8.1): each resolved instance gets a
+ /// `/Discover`, and is listed only if it answers with a name (DISC-1).
+ /// Stops early when `on_listed` returns true.
+@@ -786,10 +854,12 @@ async fn run_receiver(
+         dir,
+         port,
+         accept,
++        ask_timeout,
+         no_mdns,
+         flags,
+         ..
+     } = args;
++    let ask_timeout = Duration::from_secs(ask_timeout);
+     let state = std::env::var_os("XDG_STATE_HOME")
+         .map(PathBuf::from)
+         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+@@ -798,8 +868,9 @@ async fn run_receiver(
+     let identity = Identity::load_or_generate(&state)?;
+     let mut config = Config::new(name.clone());
+     config.model_name = "Linux".into();
++    config.ask_timeout = ask_timeout;
+     let addr = SocketAddrV6::new(iface.addr, port, 0, iface.index);
+-    let (receiver, mut events) = Receiver::bind(addr, &identity, Options::new(config, dir)).await?;
++    let (receiver, events) = Receiver::bind(addr, &identity, Options::new(config, dir)).await?;
+     tokio::spawn(receiver.run());
+ 
+     let service_id = interface_service_id(iface.addr);
+@@ -825,40 +896,62 @@ async fn run_receiver(
+         iface.addr
+     );
+ 
+-    if args.json {
+-        let input = tokio::io::BufReader::new(tokio::io::stdin());
+-        tokio::select! {
+-            result = json::receive(events, accept, input, io::stdout()) => result?,
+-            _ = tokio::signal::ctrl_c() => {},
++    let input = tokio::io::BufReader::new(tokio::io::stdin());
++    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
++    let serve = async {
++        if args.json {
++            json::receive(events, accept, ask_timeout, input, io::stdout()).await
++        } else {
++            prompt(events, accept, ask_timeout, input).await;
++            Ok(())
++        }
++    };
++    let result = tokio::select! {
++        result = serve => result,
++        () = announce_to_new_peers(registration.as_ref()) => Ok(()),
++        _ = tokio::signal::ctrl_c() => Ok(()),
++        _ = term.recv() => Ok(()),
++    };
++    // A detached responder would be killed with the runtime before its
++    // goodbye goes out, leaving stale records on Apple peers (#125).
++    if let Some(registration) = registration {
++        match tokio::time::timeout(Duration::from_secs(2), registration.withdraw()).await {
++            Ok(Ok(())) => {}
++            Ok(Err(e)) => eprintln!("mDNS withdrawal failed: {e}"),
++            Err(_) => eprintln!("mDNS withdrawal timed out"),
+         }
+-        return Ok(ExitCode::SUCCESS);
+     }
+-    let mut known_peers = read_peer_lines(STANDALONE_PEERS_FILE);
+-    let mut peer_poll = tokio::time::interval(PEERS_POLL_INTERVAL);
+-    peer_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+-    peer_poll.tick().await;
++    result.map(|()| ExitCode::SUCCESS)
++}
+ 
+-    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
++/// Announces us again whenever a standalone radio hears a new AWDL peer, so
++/// it needn't wait for the next periodic burst.
++async fn announce_to_new_peers(registration: Option<&owly_airdrop::driver::mdns::Registration>) {
++    let Some(registration) = registration else {
++        return std::future::pending().await;
++    };
++    let mut known = read_peer_lines(STANDALONE_PEERS_FILE);
++    let mut poll = tokio::time::interval(PEERS_POLL_INTERVAL);
++    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+     loop {
+-        let event = tokio::select! {
+-            event = events.recv() => event,
+-            _ = peer_poll.tick(), if registration.is_some() => {
+-                let current = read_peer_lines(STANDALONE_PEERS_FILE);
+-                if let Some(reg) = &registration
+-                    && current.iter().any(|p| !known_peers.contains(p))
+-                {
+-                    reg.announce_now();
+-                }
+-                known_peers = current;
+-                continue;
+-            }
+-            _ = tokio::signal::ctrl_c() => break,
+-            _ = term.recv() => break,
+-        };
+-        let Some(event) = event else {
+-            break;
+-        };
++        poll.tick().await;
++        let current = read_peer_lines(STANDALONE_PEERS_FILE);
++        if !current.is_subset(&known) {
++            registration.announce_now();
++        }
++        known = current;
++    }
++}
++
++/// Reports what comes in, and asks about each request on the terminal.
++async fn prompt(
++    mut events: tokio::sync::mpsc::Receiver<ReceiverEvent>,
++    accept: bool,
++    ask_timeout: Duration,
++    input: impl tokio::io::AsyncBufRead + Unpin,
++) {
++    let mut input = input.lines();
++    while let Some(event) = events.recv().await {
+         match event {
+             ReceiverEvent::Discovered { peer, .. } => eprintln!("seen by {peer}"),
+             ReceiverEvent::Request(request) => {
+@@ -889,15 +982,15 @@ async fn run_receiver(
+                     continue;
+                 }
+                 eprint!("accept? [y/N] ");
+-                // ASK-2: the receiver declines by itself after 15 s.
+-                let answer = tokio::time::timeout(Duration::from_secs(15), stdin.next_line()).await;
+-                match answer {
++                // ASK-2: the receiver declines by itself after that long.
++                match tokio::time::timeout(ask_timeout, input.next_line()).await {
+                     Ok(Ok(Some(line))) if line.trim().eq_ignore_ascii_case("y") => request.accept(),
+                     Ok(_) => request.decline(),
+                     Err(_) => eprintln!("\ntimed out"),
+                 }
+             }
+             ReceiverEvent::Withdrawn { .. } => eprintln!("the request was withdrawn"),
++            ReceiverEvent::Progress { .. } => {}
+             // SEC-4: shown, never opened.
+             ReceiverEvent::Urls { urls, .. } => {
+                 for u in urls {
+@@ -912,16 +1005,6 @@ async fn run_receiver(
+             ReceiverEvent::Failed { reason, .. } => eprintln!("transfer failed: {reason}"),
+         }
+     }
+-    // A detached responder would be killed with the runtime before its
+-    // goodbye goes out, leaving stale records on Apple peers (#125).
+-    if let Some(registration) = registration {
+-        match tokio::time::timeout(Duration::from_secs(2), registration.withdraw()).await {
+-            Ok(Ok(())) => {}
+-            Ok(Err(e)) => eprintln!("mDNS withdrawal failed: {e}"),
+-            Err(_) => eprintln!("mDNS withdrawal timed out"),
+-        }
+-    }
+-    Ok(ExitCode::SUCCESS)
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/owly-cli/src/json.rs b/crates/owly-cli/src/json.rs
+index 7a88d1c..aedef85 100644
+--- a/crates/owly-cli/src/json.rs
++++ b/crates/owly-cli/src/json.rs
+@@ -3,6 +3,7 @@
+ use std::collections::HashMap;
+ use std::io::{self, Write};
+ use std::path::PathBuf;
++use std::time::Duration;
+ 
+ use owly_airdrop::driver::receiver::{ReceiverEvent, Request};
+ use owly_airdrop::proto::messages::Offer;
+@@ -22,12 +23,21 @@ pub enum Event {
+     Request {
+         id: u64,
+         sender: String,
++        /// Where it comes from.
++        address: String,
+         items: Vec<String>,
++        /// The files' size, when the sender says it.
++        #[serde(skip_serializing_if = "Option::is_none")]
++        bytes: Option<u64>,
+         timeout: u64,
+     },
+     Withdrawn {
+         id: u64,
+     },
++    Progress {
++        id: u64,
++        bytes: u64,
++    },
+     Received {
+         id: u64,
+         paths: Vec<PathBuf>,
+@@ -42,8 +52,29 @@ pub enum Event {
+     },
+ }
+ 
++/// What `owly send --json` reports, after the [`Event::Receiver`] it found.
++/// One of the last three ends it.
++#[derive(Debug, Serialize)]
++#[serde(tag = "event", rename_all = "snake_case")]
++pub enum SendEvent {
++    Accepted,
++    /// Bytes of the files the receiver has, and of all of them.
++    Progress {
++        bytes: u64,
++        total: u64,
++    },
++    Delivered,
++    Declined {
++        /// Nobody answered, rather than saying no.
++        unanswered: bool,
++    },
++    Failed {
++        reason: String,
++    },
++}
++
+ /// Complete and flush each line so a pipe reader can respond immediately.
+-pub fn write_event(output: &mut impl Write, event: &Event) -> io::Result<()> {
++pub fn write_event(output: &mut impl Write, event: &impl Serialize) -> io::Result<()> {
+     serde_json::to_writer(&mut *output, event).map_err(|error| {
+         io::Error::new(
+             error.io_error_kind().unwrap_or(io::ErrorKind::InvalidData),
+@@ -65,9 +96,11 @@ struct Decision {
+ /// Keeping input/output injectable lets tests exercise the actual pipe loop.
+ /// With `accept`, each request is accepted once it's reported, and the input
+ /// isn't read, so a caller that closes it doesn't stop the receiver.
++/// `timeout` is how long the receiver holds a request open.
+ pub async fn receive(
+     mut events: mpsc::Receiver<ReceiverEvent>,
+     accept: bool,
++    timeout: Duration,
+     input: impl AsyncBufRead + Unpin,
+     mut output: impl Write,
+ ) -> io::Result<()> {
+@@ -92,15 +125,20 @@ pub async fn receive(
+                 let event = match event {
+                     ReceiverEvent::Discovered { .. } => continue,
+                     ReceiverEvent::Request(request) => {
+-                        let items = match &request.ask.offer {
+-                            Offer::Files(files) => files.iter().map(|file| file.name.clone()).collect(),
+-                            Offer::Urls(urls) => urls.clone(),
++                        let (items, bytes) = match &request.ask.offer {
++                            Offer::Files(files) => (
++                                files.iter().map(|file| file.name.clone()).collect(),
++                                files.iter().map(|file| file.size).sum(),
++                            ),
++                            Offer::Urls(urls) => (urls.clone(), None),
+                         };
+                         let event = Event::Request {
+                             id: request.id,
+                             sender: request.ask.sender_computer_name.clone(),
++                            address: request.peer.ip().to_string(),
+                             items,
+-                            timeout: owly_airdrop::proto::receiver::ASK_TIMEOUT.as_secs(),
++                            bytes,
++                            timeout: timeout.as_secs(),
+                         };
+                         pending.insert(request.id, request);
+                         event
+@@ -109,6 +147,7 @@ pub async fn receive(
+                         pending.remove(&id);
+                         Event::Withdrawn { id }
+                     }
++                    ReceiverEvent::Progress { id, bytes } => Event::Progress { id, bytes },
+                     ReceiverEvent::Received { id, paths } => {
+                         pending.remove(&id);
+                         Event::Received { id, paths }
+@@ -137,9 +176,10 @@ pub async fn receive(
+ mod tests {
+     use super::*;
+     use serde_json::json;
+-    use std::time::Duration;
+     use tokio::io::{AsyncWriteExt, BufReader};
+ 
++    const TIMEOUT: Duration = Duration::from_secs(40);
++
+     #[test]
+     fn decisions_require_an_id_and_an_explicit_boolean() {
+         let decision: Decision = serde_json::from_str(r#"{"id":7,"accept":false}"#).unwrap();
+@@ -232,6 +272,9 @@ mod tests {
+     async fn receiver_reports_results_and_ends_when_events_close() {
+         let (tx, rx) = mpsc::channel(8);
+         tx.send(ReceiverEvent::Withdrawn { id: 1 }).await.unwrap();
++        tx.send(ReceiverEvent::Progress { id: 2, bytes: 1000 })
++            .await
++            .unwrap();
+         tx.send(ReceiverEvent::Received {
+             id: 2,
+             paths: vec![PathBuf::from("/tmp/a b.txt")],
+@@ -253,7 +296,7 @@ mod tests {
+         drop(tx);
+         let (_keep_input_open, input) = tokio::io::duplex(256);
+         let mut bytes = Vec::new();
+-        receive(rx, false, BufReader::new(input), &mut bytes)
++        receive(rx, false, TIMEOUT, BufReader::new(input), &mut bytes)
+             .await
+             .unwrap();
+         let values: Vec<serde_json::Value> = String::from_utf8(bytes)
+@@ -266,6 +309,7 @@ mod tests {
+             vec![
+                 json!({"event":"ready"}),
+                 json!({"event":"withdrawn","id":1}),
++                json!({"event":"progress","id":2,"bytes":1000}),
+                 json!({"event":"received","id":2,"paths":["/tmp/a b.txt"]}),
+                 json!({"event":"urls","id":3,"urls":["https://example.org"]}),
+                 json!({"event":"failed","id":4,"reason":"upload failed\nclosed"})
+@@ -279,7 +323,7 @@ mod tests {
+         let mut output = Vec::new();
+         tokio::time::timeout(
+             Duration::from_secs(1),
+-            receive(rx, false, &b""[..], &mut output),
++            receive(rx, false, TIMEOUT, &b""[..], &mut output),
+         )
+         .await
+         .unwrap()
+@@ -340,6 +384,7 @@ mod tests {
+         let frontend = tokio::spawn(receive(
+             rx,
+             action == "auto",
++            TIMEOUT,
+             BufReader::new(reader),
+             Lines(lines, Vec::new()),
+         ));
+@@ -347,7 +392,7 @@ mod tests {
+         let event = output.recv().await.unwrap();
+         assert_eq!(
+             event,
+-            json!({"event":"request","id":id,"sender":"sender","items":["https://example.org"],"timeout":15})
++            json!({"event":"request","id":id,"sender":"sender","address":"::1","items":["https://example.org"],"timeout":40})
+         );
+         match action {
+             "accept" | "decline" => {
+diff --git a/crates/owly-cli/src/main.rs b/crates/owly-cli/src/main.rs
+index 33cd59a..c1e1102 100644
+--- a/crates/owly-cli/src/main.rs
++++ b/crates/owly-cli/src/main.rs
+@@ -134,6 +134,8 @@ mod cli_tests {
+             assert!(Cli::try_parse_from(json).is_ok());
+         }
+         assert!(Cli::try_parse_from(["owly", "receive", "--json", "--accept"]).is_ok());
++        assert!(Cli::try_parse_from(["owly", "send", "--to", "x", "--", "a"]).is_ok());
++        assert!(Cli::try_parse_from(["owly", "send", "--json", "--to", "x", "--", "a"]).is_ok());
+         assert!(Cli::try_parse_from(["owly", "receive", "--accept"]).is_ok());
+     }
+ }
+diff --git a/crates/owly-radio/src/native.rs b/crates/owly-radio/src/native.rs
+index 2136e58..81c7f0f 100644
+--- a/crates/owly-radio/src/native.rs
++++ b/crates/owly-radio/src/native.rs
+@@ -67,8 +67,15 @@ impl Native {
+         let mut cfg = cfg;
+         // The driver may take less than its MTU says.
+         let asked = cfg.max_frame;
+-        let limit = if asked == FRAME_BY_MTU { usize::MAX } else { asked };
+-        cfg.max_frame = monitor_mtu.saturating_sub(RADIOTAP_MAX).max(1500).min(limit);
++        let limit = if asked == FRAME_BY_MTU {
++            usize::MAX
++        } else {
++            asked
++        };
++        cfg.max_frame = monitor_mtu
++            .saturating_sub(RADIOTAP_MAX)
++            .max(1500)
++            .min(limit);
+ 
+         let air = packet_socket(monitor_index, false)?;
+         let (tap_fd, offload) = open_tap(tap)?;
+diff --git a/docs/cli-json.md b/docs/cli-json.md
+index 3cf95be..b4120e1 100644
+--- a/docs/cli-json.md
++++ b/docs/cli-json.md
+@@ -2,7 +2,7 @@
+ 
+ These opt-in options allow desktop frontends and scripts to use Owly without parsing terminal formatting or answering its interactive prompt. They do not change the AirDrop protocol, radio mode or privilege model.
+ 
+-Without `--json`, the existing human-readable output and interactive receiver prompt remain the default. `--json` is supported by `browse`, `receive` and `radio up`; this change does not add JSON output to `send`.
++Without `--json`, the existing human-readable output and interactive receiver prompt remain the default. `--json` is supported by `browse`, `receive`, `send` and `radio up`.
+ 
+ ## Transport
+ 
+@@ -51,16 +51,17 @@ The receiver emits `ready` after binding and completing its configured mDNS regi
+ | Event | Fields | Meaning |
+ | --- | --- | --- |
+ | `ready` | none | Receiver startup completed. |
+-| `request` | `id`, `sender`, `items`, `timeout` | Sender asks for approval. `items` lists offered filenames or URLs. `timeout` is the receiver's approval timeout in seconds, currently 15. |
++| `request` | `id`, `sender`, `address`, `items`, `bytes`, `timeout` | Sender asks for approval. `address` is the sender's IPv6 address. `items` lists offered filenames or URLs. `bytes` is the files' size and is left out when the sender doesn't say it. `timeout` is the receiver's approval timeout in seconds: 15, or what `--ask-timeout` says. |
+ | `withdrawn` | `id` | The sender withdrew or the approval timer expired; remove the prompt. |
++| `progress` | `id`, `bytes` | This much of an accepted transfer's files has arrived. At most four a second. |
+ | `received` | `id`, `paths` | Transfer completed and files were committed to the destination. |
+ | `urls` | `id`, `urls` | Accepted links; they are displayed, never automatically opened. |
+-| `failed` | `id`, `reason` | Transfer failed. |
++| `failed` | `id`, `reason` | An accepted transfer failed, or its sender left. |
+ 
+ Example request:
+ 
+ ```json
+-{"event":"request","id":7,"sender":"Example iPhone","items":["photo.jpg"],"timeout":15}
++{"event":"request","id":7,"sender":"Example iPhone","address":"fe80::1","items":["photo.jpg"],"bytes":2048000,"timeout":15}
+ ```
+ 
+ Write exactly one JSON object per stdin line to answer:
+@@ -73,7 +74,24 @@ Use `false` to decline. `id` must be a non-negative integer and `accept` must be
+ 
+ Multiple requests can be pending; associate each prompt with its own `id`. Handle `withdrawn` to close expired prompts. `timeout` is the configured approval window rather than a fresh deadline starting when a frontend renders its UI. Discovery-only observations are not emitted in JSON mode.
+ 
+-Without `--accept`, keep stdin open while waiting for transfers. EOF stops the receiver and drops unanswered requests, which declines them. Ctrl-C also stops the receiver. After an answer, the underlying driver owns transfer completion and cleanup. Output write failures and input read errors also stop the JSON loop. Do not reuse IDs between receiver processes; IDs are local to one process.
++Without `--accept`, keep stdin open while waiting for transfers. EOF stops the receiver and drops unanswered requests, which declines them. Ctrl-C or SIGTERM also stops the receiver, and tells the network that it's gone. After an answer, the underlying driver owns transfer completion and cleanup. Output write failures and input read errors also stop the JSON loop. Do not reuse IDs between receiver processes; IDs are local to one process.
++
++## Sending
++
++```sh
++owly send --json --to 0123456789ab -- photo.jpg
++```
++
++| Event | Fields | Meaning |
++| --- | --- | --- |
++| `receiver` | `id`, `name`, `address` | The receiver was found and is being asked. |
++| `accepted` | none | Its user accepted; the files follow. |
++| `progress` | `bytes`, `total` | Bytes of the files the receiver has, and of all of them. At most four a second. |
++| `delivered` | none | It has everything. Exit status 0. |
++| `declined` | `unanswered` | Its user declined, or didn't answer when `unanswered` is true. Exit status 1. |
++| `failed` | `reason` | Anything else, including a receiver that wasn't found. Exit status 2. |
++
++One of the last three ends the stream. `progress` counts what the receiver has acknowledged rather than what was written, so it can stay below `total` until shortly before the end.
+ 
+ ## Frontend lifecycle
+ 
+-- 
+2.50.1 (Apple Git-155)
+

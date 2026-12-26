@@ -22,5 +22,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 The kernel patch in kernel/ is licensed GPL-2.0, like the qcacld-3.0 /
-qca-wifi-host-cmn files it modifies. The owly patches in owly/patches come from
-Th0rgal/qualcomm-airdrop (MIT) and apply to t4t5/omdrop-owl (MIT).
+qca-wifi-host-cmn files it modifies. So are the kernel modules in
+kernel-modules/ (the .c files). The patches in owly/patches apply to t4t5/owly
+(MIT, Copyright (c) 2026 T4T5) and are MIT too.

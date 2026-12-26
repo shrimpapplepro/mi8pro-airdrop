@@ -4,13 +4,13 @@ import android.Manifest
 import android.app.StatusBarManager
 import android.content.ComponentName
 import android.content.Intent
-import android.net.Uri
-import android.provider.Settings
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.graphics.drawable.Icon
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -24,11 +24,10 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -41,20 +40,27 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.th0rgal.razrairdrop.ui.theme.LocalOrbPalette
 import com.th0rgal.razrairdrop.ui.theme.RazrAirDropTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+private const val SEARCH_SECONDS = 10
 
 class MainActivity : ComponentActivity() {
 
@@ -185,26 +191,28 @@ private fun AirDropSettingsScreen(
         AirDropBleWake.setDiscoverableActive(context, s.discoverable)
     }
 
-    LaunchedEffect(Unit) {
-        initialCached?.let { AirDropBleWake.setDiscoverableActive(context, it.discoverable) }
-        applyState(AirDropController.getStatus())
-        while (true) {
-            delay(3500)
-            if (!busy && !scanning) {
-                applyState(AirDropController.readCachedState() ?: AirDropController.getStatus())
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            launch { AirDropController.changes.collect { AirDropController.readCachedState()?.let(::applyState) } }
+            applyState(AirDropController.getStatus())
+            while (true) {
+                delay(3500)
+                if (!busy && !scanning) {
+                    applyState(AirDropController.readCachedState() ?: AirDropController.getStatus())
+                }
             }
         }
     }
 
     val peers = remember(state.peers, scannedPeers) {
         val byKey = linkedMapOf<String, AirDropPeer>()
-        scannedPeers.forEach { byKey[it.mac ?: it.id] = it }
+        scannedPeers.forEach { byKey[it.id] = it }
         state.peers.forEach { p ->
-            val key = p.mac ?: p.id
-            val existing = byKey[key]
-            byKey[key] = existing?.copy(name = existing.name.ifBlank { p.name }, rssi = p.rssi ?: existing.rssi) ?: p
+            byKey.getOrPut(p.id) { PeerNames.get(context, p.mac).let { p.copy(name = it, kind = inferDeviceKind(it)) } }
         }
-        byKey.values.toList()
+        // Named devices first; nameless radio-only peers (AirDrop set to Contacts Only) last
+        byKey.values.sortedBy { it.name.isBlank() }
     }
 
     val ready = state.moduleInstalled && state.rootAvailable
@@ -311,7 +319,7 @@ private fun AirDropSettingsScreen(
             }
 
             // Incoming request
-            if (state.pendingRequest.isNotBlank()) {
+            state.pending?.let { request ->
                 QsCard(color = cardColor) {
                     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                         Row(
@@ -327,7 +335,7 @@ private fun AirDropSettingsScreen(
                                     color = palette.fgStrong,
                                 )
                                 Text(
-                                    state.pendingRequest,
+                                    "${request.sender} would like to share ${request.summary}",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = palette.fgMuted,
                                     maxLines = 3,
@@ -343,7 +351,7 @@ private fun AirDropSettingsScreen(
                                 onClick = {
                                     scope.launch {
                                         busy = true
-                                        AirDropController.declineIncoming(context)
+                                        AirDropController.answer(context, request.id, accept = false)
                                         applyState(AirDropController.getStatus())
                                         busy = false
                                     }
@@ -354,7 +362,7 @@ private fun AirDropSettingsScreen(
                                 onClick = {
                                     scope.launch {
                                         busy = true
-                                        AirDropController.acceptIncoming(context)
+                                        AirDropController.answer(context, request.id, accept = true)
                                         applyState(AirDropController.getStatus())
                                         busy = false
                                     }
@@ -424,11 +432,15 @@ private fun AirDropSettingsScreen(
                                     scope.launch {
                                         scanning = true
                                         feedback = null
-                                        val (found, err) = AirDropController.browse(5)
-                                        scannedPeers = found
-                                        if (err != null && found.isEmpty()) feedback = err
+                                        scannedPeers = emptyList()
+                                        AirDropBleWake.setShareActive(context, true)
+                                        try {
+                                            AirDropController.search(context, SEARCH_SECONDS).collect { scannedPeers = it }
+                                        } finally {
+                                            AirDropBleWake.setShareActive(context, false)
+                                            scanning = false
+                                        }
                                         applyState(AirDropController.getStatus())
-                                        scanning = false
                                     }
                                 },
                                 enabled = ready && !busy,
@@ -449,22 +461,39 @@ private fun AirDropSettingsScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             peers.forEach { peer ->
+                                val named = peer.name.isNotBlank()
                                 Column(
-                                    modifier = Modifier.width(76.dp),
+                                    modifier = Modifier
+                                        .width(76.dp)
+                                        .alpha(if (named) 1f else 0.45f),
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Avatar(peer.kind, highlighted = peer.discoveredViaAirDrop)
                                     Text(
-                                        text = peer.displayTitle,
+                                        text = if (named) peer.name else "Unknown device",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = palette.fgStrong,
                                         textAlign = TextAlign.Center,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    if (!named) {
+                                        Text(
+                                            text = "Contacts only",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.fgMuted,
+                                        )
+                                    }
                                 }
                             }
+                        }
+                        if (peers.any { it.name.isBlank() }) {
+                            Text(
+                                text = "Unknown devices only accept AirDrop from their contacts. Ask the owner to set AirDrop to Everyone for 10 minutes.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.fgMuted,
+                            )
                         }
                     }
                     Text(
@@ -525,7 +554,7 @@ private fun AirDropSettingsScreen(
                     onReloadDriver = {
                         scope.launch {
                             busy = true
-                            applyState(AirDropController.loadDriver(force = true))
+                            applyState(AirDropController.reloadDriver())
                             busy = false
                         }
                     },
@@ -823,8 +852,8 @@ private fun SettingsSheet(
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.fgMuted,
                 )
-                if (state.awdlStatus.isNotBlank()) {
-                    Text(state.awdlStatus, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = palette.fgMuted)
+                if (state.link.isNotBlank()) {
+                    Text("Link: ${state.link}", fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = palette.fgMuted)
                 }
                 Box(
                     modifier = Modifier

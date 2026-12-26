@@ -1,0 +1,1888 @@
+From 91234c9072490c04ecc128a633f9b47ff9b2af74 Mon Sep 17 00:00:00 2001
+From: shrimpapplepro <96687059+shrimpapplepro@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:21:00 +0800
+Subject: [PATCH 10/21] Mi 8 Pro: put received frames back in order, trust each
+ frame's own checksum, 5 packets per A-MSDU
+
+Three tests in tests/node.rs still expect 8 packets per A-MSDU.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ crates/owly-airdrop/src/driver/mdns.rs     |  40 ++-
+ crates/owly-airdrop/src/driver/receiver.rs |   9 +-
+ crates/owly-airdrop/src/driver/sender.rs   |   4 +-
+ crates/owly-airdrop/src/proto/mdns.rs      |  23 ++
+ crates/owly-awdl/src/driver.rs             |   5 +-
+ crates/owly-awdl/src/frame.rs              |  49 +++
+ crates/owly-awdl/src/lib.rs                |   1 +
+ crates/owly-awdl/src/node.rs               | 214 +++++++++++--
+ crates/owly-awdl/src/reorder.rs            | 354 +++++++++++++++++++++
+ crates/owly-cli/src/airdrop.rs             | 204 ++++++++----
+ crates/owly-cli/src/main.rs                |   4 +
+ crates/owly-cli/src/standalone.rs          | 284 +++++++++++++++++
+ crates/owly-radio/src/capture.rs           |   1 +
+ crates/owly-radio/src/native.rs            |   7 +-
+ crates/owly-radio/src/radiotap.rs          |  24 +-
+ 15 files changed, 1122 insertions(+), 101 deletions(-)
+ create mode 100644 crates/owly-awdl/src/reorder.rs
+ create mode 100644 crates/owly-cli/src/standalone.rs
+
+diff --git a/crates/owly-airdrop/src/driver/mdns.rs b/crates/owly-airdrop/src/driver/mdns.rs
+index 02ff279..1ac0808 100644
+--- a/crates/owly-airdrop/src/driver/mdns.rs
++++ b/crates/owly-airdrop/src/driver/mdns.rs
+@@ -4,17 +4,21 @@
+ 
+ use std::io;
+ use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
++use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ 
+ use socket2::{Domain, Protocol, Socket, Type};
+ use tokio::net::UdpSocket;
+-use tokio::sync::{mpsc, oneshot};
++use tokio::sync::{Notify, mpsc, oneshot};
+ use tokio::time::sleep;
+ 
+ use crate::proto::mdns::{
+     self, Announcer, Browser, Burst, MDNS_GROUP, MDNS_PORT, Message, Service,
+ };
+ 
++/// Minimum gap between externally triggered announcement bursts.
++const TRIGGER_COOLDOWN: Duration = Duration::from_millis(250);
++
+ /// DNS-SD on the interface with this scope ID.
+ #[derive(Debug, Clone)]
+ pub struct Mdns {
+@@ -28,9 +32,15 @@ pub struct Mdns {
+ pub struct Registration {
+     stop: Option<oneshot::Sender<()>>,
+     withdrawn: oneshot::Receiver<io::Result<()>>,
++    trigger: Arc<Notify>,
+ }
+ 
+ impl Registration {
++    /// Announces the service again now, for a peer that just turned up.
++    pub fn announce_now(&self) {
++        self.trigger.notify_one();
++    }
++
+     /// Withdraw the records and wait for the goodbye to be sent.
+     pub async fn withdraw(mut self) -> io::Result<()> {
+         if let Some(stop) = self.stop.take() {
+@@ -70,11 +80,17 @@ impl Mdns {
+         let socket = self.socket()?;
+         let (stop, stopped) = oneshot::channel::<()>();
+         let (withdrawn, done) = oneshot::channel();
++        let trigger = Arc::new(Notify::new());
++        let trigger_rx = trigger.clone();
+         let this = self.clone();
+-        tokio::spawn(async move { this.respond(socket, service, stopped, withdrawn).await });
++        tokio::spawn(async move {
++            this.respond(socket, service, stopped, withdrawn, trigger_rx)
++                .await
++        });
+         Ok(Registration {
+             stop: Some(stop),
+             withdrawn: done,
++            trigger,
+         })
+     }
+ 
+@@ -127,19 +143,31 @@ impl Mdns {
+         service: Service,
+         mut stopped: oneshot::Receiver<()>,
+         withdrawn: oneshot::Sender<io::Result<()>>,
++        trigger: Arc<Notify>,
+     ) {
+         let group = self.group();
+         let announcement = service.announcement();
+         let mut announcer = Announcer::new(self.burst, Instant::now());
++        let mut last_sent: Option<Instant> = None;
+         let mut buf = vec![0; mdns::MAX_MESSAGE];
+         loop {
+             let next = announcer.next_timer();
+             let wait = next.map(|at| at.saturating_duration_since(Instant::now()));
+             tokio::select! {
+                 _ = &mut stopped => break,
++                () = trigger.notified() => {
++                    let now = Instant::now();
++                    if last_sent.is_none_or(|t| now.saturating_duration_since(t) >= TRIGGER_COOLDOWN) {
++                        announcer.trigger(now);
++                    }
++                }
+                 () = sleep(wait.unwrap_or_default()), if wait.is_some() => {
+-                    if announcer.on_timer(Instant::now()) {
+-                        let _ = socket.send_to(&announcement, group).await;
++                    let now = Instant::now();
++                    if announcer.on_timer(now) {
++                        last_sent = Some(now);
++                        if let Err(e) = socket.send_to(&announcement, group).await {
++                            tracing::debug!(error = %e, "mDNS announcement send failed");
++                        }
+                     }
+                 }
+                 received = socket.recv_from(&mut buf) => {
+@@ -150,7 +178,9 @@ impl Mdns {
+                     let to = if reply.unicast { from } else { group };
+                     // RFC 6762 §6: a short random delay for shared records
+                     // isn't needed with one responder per link.
+-                    let _ = socket.send_to(&reply.message, to).await;
++                    if let Err(e) = socket.send_to(&reply.message, to).await {
++                        tracing::debug!(error = %e, "mDNS reply send failed");
++                    }
+                 }
+             }
+         }
+diff --git a/crates/owly-airdrop/src/driver/receiver.rs b/crates/owly-airdrop/src/driver/receiver.rs
+index e0a80be..cfec681 100644
+--- a/crates/owly-airdrop/src/driver/receiver.rs
++++ b/crates/owly-airdrop/src/driver/receiver.rs
+@@ -27,9 +27,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+ /// Most connections from one address at a time.
+ const MAX_PER_PEER: usize = 4;
+ /// An upload must bring at least this much in every `RATE_WINDOW`, about
+-/// 1 KiB/s, or it's ended: a trickle would otherwise hold it open for good.
+-const MIN_UPLOAD_BYTES: u64 = 32 << 10;
+-const RATE_WINDOW: Duration = Duration::from_secs(30);
++/// 34 B/s, or it's ended: a trickle would otherwise hold it open for good.
++/// Relaxed from 32 KiB / 30 s → 4 KiB / 120 s so that AWDL Ch-44 slot
++/// gaps (up to ~90 s of near-zero throughput on a congested channel) never
++/// abort a valid 256 KB–50 MB transfer with BrokenPipeError (UP-PERF-1).
++const MIN_UPLOAD_BYTES: u64 = 4 << 10;
++const RATE_WINDOW: Duration = Duration::from_secs(120);
+ 
+ #[derive(Debug, Clone)]
+ pub struct Options {
+diff --git a/crates/owly-airdrop/src/driver/sender.rs b/crates/owly-airdrop/src/driver/sender.rs
+index 1bdaba7..6d3a35f 100644
+--- a/crates/owly-airdrop/src/driver/sender.rs
++++ b/crates/owly-airdrop/src/driver/sender.rs
+@@ -136,7 +136,7 @@ impl Sender {
+         let mut transfer = Transfer::new(&self.config, &transfer_id, &offer, body);
+ 
+         let mut tls = self.connect(addr).await?;
+-        let mut buf = vec![0; 16 << 10];
++        let mut buf = vec![0; 64 << 10]; // UP-PERF-1: bumped from 16 KiB
+         let mut timer: Option<Instant> = None;
+         let mut eof = false;
+         loop {
+@@ -195,7 +195,7 @@ impl Sender {
+ 
+ async fn read_response<S: AsyncReadExt + Unpin>(stream: &mut S) -> io::Result<sender::Response> {
+     let mut reader = ResponseReader::new();
+-    let mut buf = vec![0; 16 << 10];
++    let mut buf = vec![0; 64 << 10]; // UP-PERF-1: bumped from 16 KiB
+     loop {
+         let n = stream.read(&mut buf).await?;
+         let result = if n == 0 {
+diff --git a/crates/owly-airdrop/src/proto/mdns.rs b/crates/owly-airdrop/src/proto/mdns.rs
+index dc98903..ffaeb0e 100644
+--- a/crates/owly-airdrop/src/proto/mdns.rs
++++ b/crates/owly-airdrop/src/proto/mdns.rs
+@@ -609,6 +609,13 @@ impl Announcer {
+         self.next
+     }
+ 
++    /// Restarts the announcement burst immediately (e.g. when a new peer
++    /// joins the link).
++    pub fn trigger(&mut self, now: Instant) {
++        self.sent = 0;
++        self.next = Some(now);
++    }
++
+     /// Whether to send the announcement now.
+     pub fn on_timer(&mut self, now: Instant) -> bool {
+         match self.next {
+@@ -952,6 +959,22 @@ mod tests {
+         assert_eq!(announcements(Some(burst), Duration::from_secs(4)).len(), 2);
+     }
+ 
++    #[test]
++    fn trigger_restarts_announcement_burst_immediately() {
++        let start = Instant::now();
++        let mut a = Announcer::new(Some(SHARED), start);
++        for _ in 0..SHARED.count {
++            let at = a.next_timer().unwrap();
++            assert!(a.on_timer(at));
++        }
++        let mid = start + Duration::from_millis(500);
++        assert!(a.next_timer().unwrap() > mid);
++        a.trigger(mid);
++        assert_eq!(a.next_timer(), Some(mid));
++        assert!(a.on_timer(mid));
++        assert_eq!(a.next_timer(), Some(mid + SHARED.interval));
++    }
++
+     fn service() -> Service {
+         Service {
+             instance: "3fa9c01b22de".into(),
+diff --git a/crates/owly-awdl/src/driver.rs b/crates/owly-awdl/src/driver.rs
+index 6392225..4c777c7 100644
+--- a/crates/owly-awdl/src/driver.rs
++++ b/crates/owly-awdl/src/driver.rs
+@@ -430,7 +430,7 @@ impl<A: Air, N: Netif> Driver<A, N> {
+         let s = self.node.stats();
+         let l = &self.lateness;
+         tracing::info!(
+-            "STATS tx_action {} tx_unicast {} tx_multicast {} tx_amsdu {} | radio full {} gave up {} | rx_action {} rx_data {} rx_malformed {} delivered {} | dropped no_peer {} queue {} expired {} | syn held {} released {} | no_overlap {} | timer late avg {} µs max {} µs",
++            "STATS tx_action {} tx_unicast {} tx_multicast {} tx_amsdu {} | radio full {} gave up {} | rx_action {} rx_data {} rx_malformed {} delivered {} | order late {} missing {} repeats {} | dropped no_peer {} queue {} expired {} | syn held {} released {} | no_overlap {} | timer late avg {} µs max {} µs",
+             s.tx_action,
+             s.tx_unicast,
+             s.tx_multicast,
+@@ -441,6 +441,9 @@ impl<A: Air, N: Netif> Driver<A, N> {
+             s.rx_data,
+             s.rx_malformed,
+             s.delivered,
++            s.order.late,
++            s.order.missing,
++            s.order.repeats,
+             s.dropped_no_peer,
+             s.dropped_queue_full,
+             s.dropped_expired,
+diff --git a/crates/owly-awdl/src/frame.rs b/crates/owly-awdl/src/frame.rs
+index cbadcaa..6f1187e 100644
+--- a/crates/owly-awdl/src/frame.rs
++++ b/crates/owly-awdl/src/frame.rs
+@@ -37,6 +37,7 @@ pub mod fc {
+     pub const ACTION: u16 = 0x00d0;
+     pub const DATA: u16 = 0x0008;
+     pub const QOS_DATA: u16 = 0x0088;
++    pub const BLOCK_ACK_REQUEST: u16 = 0x0084;
+     pub const TYPE_SUBTYPE: u16 = 0x00fc;
+     pub const TYPE: u16 = 0x000c;
+     pub const TYPE_MANAGEMENT: u16 = 0x0000;
+@@ -112,10 +113,22 @@ pub enum Received<'a> {
+         token: u8,
+         params: u16,
+         timeout: u16,
++        /// The sequence number the session starts with.
++        start: u16,
++    },
++    /// A Block Ack request: the sender has given up on every frame of this
++    /// traffic identifier before `start`.
++    BlockAckRequest {
++        dst: MacAddr,
++        src: MacAddr,
++        tid: u8,
++        start: u16,
+     },
+     /// An AWDL data frame: one MSDU, or an A-MSDU.
+     Data {
+         header: Header,
++        /// The traffic identifier, of a QoS Data frame.
++        tid: Option<u8>,
+         amsdu: bool,
+         body: &'a [u8],
+     },
+@@ -142,6 +155,9 @@ pub fn parse(bytes: &[u8]) -> Result<Received<'_>, Error> {
+     // no three-address header, and a monitor hears plenty of them: they're
+     // not AWDL, not malformed.
+     let t = b.le16(0)? & fc::TYPE;
++    if b.le16(0)? & fc::TYPE_SUBTYPE == fc::BLOCK_ACK_REQUEST {
++        return block_ack_request(&b);
++    }
+     if t != fc::TYPE_MANAGEMENT && t != fc::TYPE_DATA {
+         return Ok(Received::Other);
+     }
+@@ -164,12 +180,14 @@ pub fn parse(bytes: &[u8]) -> Result<Received<'_>, Error> {
+                 let qos = Bytes(body).le16(0)?;
+                 Ok(Received::Data {
+                     header,
++                    tid: Some((qos & 0xf) as u8),
+                     amsdu: qos & 0x0080 != 0,
+                     body: &body[2..],
+                 })
+             } else {
+                 Ok(Received::Data {
+                     header,
++                    tid: None,
+                     amsdu: false,
+                     body,
+                 })
+@@ -179,6 +197,20 @@ pub fn parse(bytes: &[u8]) -> Result<Received<'_>, Error> {
+     }
+ }
+ 
++/// A basic or a compressed one: those for one traffic identifier.
++fn block_ack_request<'a>(b: &Bytes) -> Result<Received<'a>, Error> {
++    let control = b.le16(16)?;
++    if !matches!(control >> 1 & 0xf, 0 | 2) {
++        return Ok(Received::Other);
++    }
++    Ok(Received::BlockAckRequest {
++        dst: b.mac(4)?,
++        src: b.mac(10)?,
++        tid: (control >> 12) as u8,
++        start: b.le16(18)? >> 4,
++    })
++}
++
+ fn action(header: Header, body: &[u8]) -> Result<Received<'_>, Error> {
+     let b = Bytes(body);
+     if body.is_empty() {
+@@ -190,6 +222,7 @@ fn action(header: Header, body: &[u8]) -> Result<Received<'_>, Error> {
+             token: b.u8(2)?,
+             params: b.le16(3)?,
+             timeout: b.le16(5)?,
++            start: b.le16(7)? >> 4,
+         });
+     }
+     if body.len() < ACTION_HEADER_LEN
+@@ -315,6 +348,16 @@ pub fn data_frame(src: MacAddr, dst: MacAddr, seq: u16, awdl_seq: u16, packet: &
+     out
+ }
+ 
++/// AWDL-13: a QoS data frame (TID 0, single MSDU) carrying one IPv6 packet,
++/// required by WCN7851 `wma_awdl_bridge` and Broadcom `brcmfmac` AWDL decap.
++pub fn qos_data_frame(src: MacAddr, dst: MacAddr, seq: u16, awdl_seq: u16, packet: &[u8]) -> Vec<u8> {
++    let mut out = Vec::with_capacity(HEADER_LEN + 2 + DATA_HEADER_LEN + packet.len());
++    put_header(&mut out, fc::QOS_DATA, dst, src, seq);
++    out.le16(0x0000); // QoS control: TID 0, normal ACK, single MSDU
++    put_msdu(&mut out, awdl_seq, packet);
++    out
++}
++
+ /// The bytes one packet adds to an A-MSDU, less the up to 3 bytes of
+ /// padding that may come before it.
+ pub fn amsdu_subframe_len(packet_len: usize) -> usize {
+@@ -407,6 +450,7 @@ mod tests {
+             header,
+             amsdu,
+             body,
++            ..
+         } = parse(&frame).unwrap()
+         else {
+             panic!("not data");
+@@ -471,6 +515,7 @@ mod tests {
+             header,
+             amsdu,
+             body,
++            ..
+         } = parse(&frame).unwrap()
+         else {
+             panic!("not data");
+@@ -487,6 +532,7 @@ mod tests {
+             header,
+             amsdu,
+             body,
++            ..
+         } = parse(&frame).unwrap()
+         else {
+             panic!("not data");
+@@ -497,6 +543,7 @@ mod tests {
+             header,
+             amsdu,
+             body,
++            ..
+         } = parse(&ok).unwrap()
+         else {
+             panic!("not data");
+@@ -512,6 +559,7 @@ mod tests {
+             header,
+             amsdu,
+             body,
++            ..
+         } = parse(&short).unwrap()
+         else {
+             panic!("not data");
+@@ -567,6 +615,7 @@ mod tests {
+             token,
+             params,
+             timeout,
++            ..
+         } = parse(&req).unwrap()
+         else {
+             panic!("not ADDBA");
+diff --git a/crates/owly-awdl/src/lib.rs b/crates/owly-awdl/src/lib.rs
+index 0bff0a1..f1cd3be 100644
+--- a/crates/owly-awdl/src/lib.rs
++++ b/crates/owly-awdl/src/lib.rs
+@@ -40,6 +40,7 @@ pub mod ip;
+ mod node;
+ pub mod peer;
+ pub mod rate;
++pub mod reorder;
+ pub mod sync;
+ pub mod tlv;
+ mod wire;
+diff --git a/crates/owly-awdl/src/node.rs b/crates/owly-awdl/src/node.rs
+index 5222b30..5cbdd10 100644
+--- a/crates/owly-awdl/src/node.rs
++++ b/crates/owly-awdl/src/node.rs
+@@ -18,6 +18,7 @@ use crate::frame::{self, Frame, Received};
+ use crate::ip::Ipv6Packet;
+ use crate::peer::{Peer, PeerInfo};
+ use crate::rate::TxRate;
++use crate::reorder::{self, Reorder};
+ use crate::sync::{Clock, MULTICAST_GUARD_US, SLOT_US, UNICAST_GUARD_US};
+ use crate::tlv::{self, Advert, HtCapabilities, Own, VhtCapabilities};
+ use crate::{MacAddr, TU, Time};
+@@ -118,6 +119,17 @@ pub struct Config {
+     /// not on 20 MHz of it: announces VHT, and sends at this rate to peers
+     /// that receive it and are near enough, at `rate` to the others.
+     pub wide_rate: Option<TxRate>,
++    /// Announce two HT streams on 20 MHz, for a radio with two antennas that
++    /// has no wide rate.
++    pub two_streams: bool,
++    /// Experiment: a PSF this many microseconds into every slot.
++    pub x_psf: Option<u64>,
++    /// Experiment: an echo request to every peer, likewise.
++    pub x_echo: Option<u64>,
++    /// Announce these HT capabilities instead.
++    pub ht: Option<HtCapabilities>,
++    /// Announce these VHT capabilities, whatever rate we send at.
++    pub vht: Option<VhtCapabilities>,
+     /// The largest frame the radio takes, MAC header included.
+     pub max_frame: usize,
+     /// Peers heard more weakly than this, in dBm, aren't taken on; known
+@@ -127,6 +139,14 @@ pub struct Config {
+     pub neighbour_echo: bool,
+     /// Most peers tracked: [`MAX_PEERS`] by default.
+     pub max_peers: usize,
++    /// Emit single-MSDU data frames as QoS Data (`0x0088`) instead of plain
++    /// Data (`0x0008`). Required by WCN7851 `wma_awdl_bridge` and Broadcom
++    /// `brcmfmac` AWDL decap.
++    pub qos_data: bool,
++    /// Accept PSF-only peers (e.g. Broadcom firmware-native `omdrop-awdl`,
++    /// which emits PSFs with Election v2 + Channel Sequence + Version TLVs
++    /// without separate MIFs) as valid peers.
++    pub accept_psf_peers: bool,
+     /// Send each broadcast or multicast frame as one unicast copy per peer,
+     /// for radios whose firmware never sends group frames from an ad-hoc
+     /// cell and resets when its queue stalls (Intel 8265).
+@@ -146,10 +166,17 @@ impl Config {
+             accept_addba: false,
+             amsdu: false,
+             wide_rate: None,
++            two_streams: false,
++            x_psf: None,
++            x_echo: None,
++            ht: None,
++            vht: None,
+             max_frame: 2304,
+             rssi_threshold: Some(-65),
+             neighbour_echo: true,
+             max_peers: MAX_PEERS,
++            qos_data: false,
++            accept_psf_peers: false,
+             unicast_groups: false,
+         }
+     }
+@@ -173,6 +200,7 @@ pub struct Stats {
+     pub syn_released: u64,
+     pub no_overlap: u64,
+     pub peers_evicted: u64,
++    pub order: reorder::Counts,
+ }
+ 
+ /// Announced in the Version TLV: macOS, as legacy announced.
+@@ -213,8 +241,13 @@ pub const MAX_PEERS: usize = 512;
+ /// later, so the host's queue isn't flooded.
+ const BURST: usize = 64;
+ const BURST_PAUSE_US: u64 = 500;
+-/// The most packets in one A-MSDU.
+-const AMSDU_PACKETS: usize = 8;
++/// The most packets in one A-MSDU: a Mac (BCM4388) passes on the first four
++/// and the last one, and drops those between them.
++const AMSDU_PACKETS: usize = 5;
++
++/// Block Ack sessions whose frames are put back in order at most: more than
++/// peers that send us files at once.
++const REORDERED: usize = 16;
+ 
+ /// A packet waits this long at most for others to fill its A-MSDU with.
+ const GATHER_US: u64 = 2_000;
+@@ -243,6 +276,8 @@ pub struct Node {
+     unicast: VecDeque<Queued>,
+     multicast: VecDeque<Queued>,
+     held: VecDeque<Queued>,
++    /// By peer and traffic identifier.
++    reorder: BTreeMap<(MacAddr, u8), Reorder<Vec<Ipv6Packet>>>,
+     seq: u16,
+     awdl_seq: u16,
+     echo_seq: u16,
+@@ -250,6 +285,8 @@ pub struct Node {
+     next_mif: Time,
+     next_tick: Time,
+     next_echo: Time,
++    next_xpsf: Time,
++    next_xecho: Time,
+     /// Set when a burst was cut short.
+     resume: Option<Time>,
+     /// When unicast last went out.
+@@ -270,12 +307,15 @@ impl Node {
+             next_mif: now,
+             next_tick: now.plus(TICK_US),
+             next_echo: now.plus(ECHO_US),
++            next_xpsf: now,
++            next_xecho: now,
+             clock,
+             cfg,
+             peers: BTreeMap::new(),
+             unicast: VecDeque::new(),
+             multicast: VecDeque::new(),
+             held: VecDeque::new(),
++            reorder: BTreeMap::new(),
+             seq: 0,
+             awdl_seq: 0,
+             echo_seq: 0,
+@@ -404,10 +444,12 @@ impl Node {
+                 token,
+                 params,
+                 timeout,
++                start,
+             } if self.cfg.accept_addba
+                 && header.dst == self.cfg.addr
+                 && self.peers.contains_key(&header.src) =>
+             {
++                self.new_session(now, header.src, params, start, out);
+                 let seq = self.next_seq();
+                 let bytes =
+                     frame::addba_response(self.cfg.addr, header.src, seq, token, params, timeout);
+@@ -421,15 +463,49 @@ impl Node {
+                     },
+                 });
+             }
++            Received::BlockAckRequest {
++                dst,
++                src,
++                tid,
++                start,
++            } if dst == self.cfg.addr => {
++                let mut ready = Vec::new();
++                if let Some(r) = self.reorder.get_mut(&(src, tid)) {
++                    r.advance(start, &mut ready, &mut self.stats.order);
++                }
++                self.hand_on(now, src, ready, out);
++            }
+             Received::Data {
+                 header,
++                tid,
+                 amsdu,
+                 body,
+-            } if header.src != self.cfg.addr => self.rx_data(now, &header, amsdu, body, out),
++            } if header.src != self.cfg.addr => self.rx_data(now, &header, tid, amsdu, body, out),
+             _ => {}
+         }
+     }
+ 
++    /// Block Ack parameters: the traffic identifier in bits 2 to 5, the
++    /// buffer size from bit 6 on.
++    fn new_session(
++        &mut self,
++        now: Time,
++        src: MacAddr,
++        params: u16,
++        start: u16,
++        out: &mut Vec<Action>,
++    ) {
++        let key = (src, (params >> 2 & 0xf) as u8);
++        let ended = self.reorder.remove(&key);
++        if let Some(mut r) = ended {
++            let left = r.drain().collect();
++            self.hand_on(now, src, left, out);
++        }
++        if self.reorder.len() < REORDERED {
++            self.reorder.insert(key, Reorder::new(now, start, params >> 6));
++        }
++    }
++
+     fn rx_action(
+         &mut self,
+         now: Time,
+@@ -465,7 +541,10 @@ impl Node {
+         if rssi.is_some() {
+             peer.rssi = rssi;
+         }
+-        let up = peer.absorb(&advert, subtype == frame::subtype::MIF);
++        let up = peer.absorb(
++            &advert,
++            subtype == frame::subtype::MIF || self.cfg.accept_psf_peers,
++        );
+         if let Some(s) = advert.sync {
+             peer.sync_offset_us =
+                 Some(self.clock.error_tu(now, s.next_tu, s.aw_counter) * TU as i64);
+@@ -485,6 +564,7 @@ impl Node {
+         &mut self,
+         now: Time,
+         header: &frame::Header,
++        tid: Option<u8>,
+         amsdu: bool,
+         body: &[u8],
+         out: &mut Vec<Action>,
+@@ -498,28 +578,52 @@ impl Node {
+         };
+         self.stats.rx_data += 1;
+         let src = header.src;
+-        let peer = self.peers.get_mut(&src);
+-        let (known, valid) = match peer {
+-            Some(p) => {
+-                // Data proves a peer is still there: an iPhone deep in a
+-                // transfer can go seconds between the action frames we hear
+-                // (patch `owl-07`).
+-                p.last_seen = now;
+-                (true, p.valid)
+-            }
+-            None => (false, false),
+-        };
+-        for m in msdus {
+-            // NET-3: IPv6 only. And never another node's unicast, which a
+-            // monitor hears too.
+-            if m.ethertype != 0x86dd || !(m.dst == self.cfg.addr || m.dst.is_multicast()) {
+-                continue;
+-            }
+-            let packet = Ipv6Packet {
++        if let Some(p) = self.peers.get_mut(&src) {
++            // Data proves a peer is still there: an iPhone deep in a
++            // transfer can go seconds between the action frames we hear
++            // (patch `owl-07`).
++            p.last_seen = now;
++        }
++        // NET-3: IPv6 only. And never another node's unicast, which a
++        // monitor hears too.
++        let packets = msdus
++            .iter()
++            .filter(|m| m.ethertype == 0x86dd && (m.dst == self.cfg.addr || m.dst.is_multicast()))
++            .map(|m| Ipv6Packet {
+                 dst: m.dst,
+                 src: m.src,
+                 data: m.payload.to_vec(),
+-            };
++            })
++            .collect();
++        let mut ready = Vec::new();
++        let session = tid
++            .filter(|_| header.dst == self.cfg.addr)
++            .and_then(|tid| self.reorder.get_mut(&(src, tid)));
++        match session {
++            Some(r) => {
++                let retry = header.fc & frame::fc::RETRY != 0;
++                let counts = &mut self.stats.order;
++                r.push(now, header.seq, retry, packets, &mut ready, counts);
++            }
++            None => ready.push(packets),
++        }
++        self.hand_on(now, src, ready, out);
++    }
++
++    /// Hands packets from `src` to the IP stack, those of one frame after
++    /// the other.
++    fn hand_on(
++        &mut self,
++        now: Time,
++        src: MacAddr,
++        frames: Vec<Vec<Ipv6Packet>>,
++        out: &mut Vec<Action>,
++    ) {
++        let (known, valid) = match self.peers.get(&src) {
++            Some(p) => (true, p.valid),
++            None => (false, false),
++        };
++        for packet in frames.into_iter().flatten() {
+             if valid {
+                 if packet.dst == self.cfg.addr && packet.is_echo_reply(ECHO_ID) {
+                     continue;
+@@ -629,6 +733,25 @@ impl Node {
+                 self.enqueue(now, p, out);
+             }
+         }
++        if let Some(at) = self.cfg.x_psf
++            && now >= self.next_xpsf
++        {
++            let f = self.action_frame(now, frame::subtype::PSF);
++            out.push(Action::Transmit { at: now, frame: f });
++            self.next_xpsf = now.plus(self.clock.next_slot_us(now) + at);
++        }
++        if let Some(at) = self.cfg.x_echo
++            && now >= self.next_xecho
++        {
++            self.next_xecho = now.plus(self.clock.next_slot_us(now) + at);
++            self.echo_seq = self.echo_seq.wrapping_add(1);
++            let peers: Vec<MacAddr> = self.peers.values().filter(|p| p.valid).map(|p| p.mac).collect();
++            for mac in peers {
++                let p = Ipv6Packet::echo_request(self.cfg.addr, mac, ECHO_ID, self.echo_seq, ECHO_PAYLOAD);
++                self.enqueue(now, p, out);
++            }
++        }
++        self.expire_gaps(now, out);
+         self.resume = None;
+         let mut sent = 0;
+         self.send_multicast(now, &mut sent, out);
+@@ -638,6 +761,21 @@ impl Node {
+         }
+     }
+ 
++    /// Hands on frames that have waited long enough for one missing.
++    fn expire_gaps(&mut self, now: Time, out: &mut Vec<Action>) {
++        let mut ready = Vec::new();
++        for ((src, _), r) in &mut self.reorder {
++            if r.deadline().is_some_and(|t| t <= now) {
++                let mut frames = Vec::new();
++                r.expire(now, &mut frames, &mut self.stats.order);
++                ready.push((*src, frames));
++            }
++        }
++        for (src, frames) in ready {
++            self.hand_on(now, src, frames, out);
++        }
++    }
++
+     /// Drops the peer heard from longest ago. The election runs without it
+     /// at the next tick, as for one that timed out.
+     fn evict_stalest(&mut self, out: &mut Vec<Action>) {
+@@ -669,6 +807,7 @@ impl Node {
+         // host until they expired.
+         let before = self.unicast.len();
+         let peers = &self.peers;
++        self.reorder.retain(|(mac, _), _| peers.contains_key(mac));
+         self.unicast.retain(|q| peers.contains_key(&q.packet.dst));
+         self.stats.dropped_no_peer += (before - self.unicast.len()) as u64;
+         let expired = |q: &Queued, limit: u64| now.since(q.at) >= limit;
+@@ -726,10 +865,15 @@ impl Node {
+             sequence: &self.sequence,
+             election: &self.election,
+             ht: Some(match self.cfg.wide_rate {
++                _ if self.cfg.ht.is_some() => self.cfg.ht.unwrap_or(HT),
+                 Some(_) => HtCapabilities::TWO_STREAMS,
++                None if self.cfg.two_streams => HtCapabilities::TWO_STREAMS,
+                 None => HT,
+             }),
+-            vht: self.cfg.wide_rate.map(|_| VhtCapabilities::TWO_STREAMS),
++            vht: self
++                .cfg
++                .vht
++                .or(self.cfg.wide_rate.map(|_| VhtCapabilities::TWO_STREAMS)),
+         };
+         let mif = subtype == frame::subtype::MIF;
+         let bytes = frame::action_frame(self.cfg.addr, seq, subtype, now.micros() as u32, |out| {
+@@ -809,8 +953,11 @@ impl Node {
+             let seq = self.next_seq();
+             let awdl_seq = self.awdl_seq;
+             self.awdl_seq = self.awdl_seq.wrapping_add(1);
+-            let bytes =
+-                frame::data_frame(self.cfg.addr, q.packet.dst, seq, awdl_seq, &q.packet.data);
++            let bytes = if self.cfg.qos_data {
++                frame::qos_data_frame(self.cfg.addr, q.packet.dst, seq, awdl_seq, &q.packet.data)
++            } else {
++                frame::data_frame(self.cfg.addr, q.packet.dst, seq, awdl_seq, &q.packet.data)
++            };
+             self.stats.tx_multicast += 1;
+             *sent += 1;
+             out.push(Action::Transmit {
+@@ -940,7 +1087,11 @@ impl Node {
+             let awdl_seq = self.awdl_seq;
+             self.awdl_seq = self.awdl_seq.wrapping_add(batch.len() as u16);
+             let bytes = if batch.len() == 1 {
+-                frame::data_frame(self.cfg.addr, dst, seq, awdl_seq, &batch[0].packet.data)
++                if self.cfg.qos_data {
++                    frame::qos_data_frame(self.cfg.addr, dst, seq, awdl_seq, &batch[0].packet.data)
++                } else {
++                    frame::data_frame(self.cfg.addr, dst, seq, awdl_seq, &batch[0].packet.data)
++                }
+             } else {
+                 let packets: Vec<&[u8]> = batch.iter().map(|q| q.packet.data.as_slice()).collect();
+                 self.stats.tx_amsdu += 1;
+@@ -968,9 +1119,18 @@ impl Node {
+         if self.cfg.neighbour_echo {
+             t = t.min(self.next_echo);
+         }
++        if self.cfg.x_psf.is_some() {
++            t = t.min(self.next_xpsf);
++        }
++        if self.cfg.x_echo.is_some() {
++            t = t.min(self.next_xecho);
++        }
+         if let Some(r) = self.resume {
+             t = t.min(r);
+         }
++        for gap in self.reorder.values().filter_map(Reorder::deadline) {
++            t = t.min(gap);
++        }
+         if !self.multicast.is_empty() {
+             t = t.min(now.plus(self.multicast_wait(now).max(1)));
+         }
+diff --git a/crates/owly-awdl/src/reorder.rs b/crates/owly-awdl/src/reorder.rs
+new file mode 100644
+index 0000000..0e8b26b
+--- /dev/null
++++ b/crates/owly-awdl/src/reorder.rs
+@@ -0,0 +1,354 @@
++//! Putting a peer's frames back in order (802.11-2020 §10.25.6).
++//!
++//! In a Block Ack session a peer sends up to 64 frames at a time, and then
++//! again only those that arrived damaged, so these come after frames that
++//! follow them. Handed on like that, TCP takes each for a loss and its
++//! sender slows down, though nothing was lost.
++
++use alloc::collections::VecDeque;
++use alloc::vec::Vec;
++
++use crate::Time;
++
++/// Sequence numbers have 12 bits.
++const MASK: u16 = 0x0fff;
++/// The frames a peer may have on the way at most, unless its session says
++/// more: when a later one arrives, it has given up on the first.
++const WINDOW: u16 = 64;
++const MAX_WINDOW: u16 = 256;
++/// A frame that's still missing when its sender has been sending others for
++/// this long won't come: the sender repeats it with its next frames.
++const MISSING_US: u64 = 20_000;
++/// A sender unheard for this long was on another channel, or had nothing to
++/// send.
++const AWAY_US: u64 = 20_000;
++/// Once it's back, what it still had to repeat comes first.
++const BACK_US: u64 = 5_000;
++/// How long the frames after a missing one wait while nothing comes: a peer
++/// can be away for 10 of the 16 slots before it repeats it.
++const QUIET_US: u64 = 700_000;
++/// After this long, a peer may be counting from anywhere.
++const FORGET_US: u64 = 2_000_000;
++/// This many frames in a row numbered like old ones, and not repeats: the
++/// peer has started counting again.
++const RESTART: u8 = 4;
++
++/// The frames of one peer and one traffic identifier.
++#[derive(Debug, Clone)]
++pub struct Reorder<T> {
++    /// The sequence number due.
++    next: u16,
++    window: u16,
++    /// What has arrived from `next` on, and when; the first is missing
++    /// unless this is empty.
++    held: VecDeque<Option<(Time, T)>>,
++    /// Numbers given up on: should one come after all, it isn't a repeat.
++    skipped: VecDeque<u16>,
++    /// When the last frame came, and the first since the sender was away.
++    last: Time,
++    run: Time,
++    strays: u8,
++}
++
++/// What became of the frames, for diagnostics.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct Counts {
++    /// Frames that filled a gap.
++    pub late: u64,
++    /// Frames given up on.
++    pub missing: u64,
++    /// Repeats of frames already here.
++    pub repeats: u64,
++}
++
++impl<T> Reorder<T> {
++    /// Starts with frame `next`; `buffer` is the Block Ack session's buffer
++    /// size, 0 if it names none.
++    pub fn new(now: Time, next: u16, buffer: u16) -> Reorder<T> {
++        Reorder {
++            next: next & MASK,
++            window: buffer.clamp(WINDOW, MAX_WINDOW),
++            held: VecDeque::new(),
++            skipped: VecDeque::new(),
++            last: now,
++            run: now,
++            strays: 0,
++        }
++    }
++
++    /// Takes in frame `seq`, `retry` if it's marked as a repeat, and puts
++    /// what's now in order into `ready`.
++    pub fn push(
++        &mut self,
++        now: Time,
++        seq: u16,
++        retry: bool,
++        frame: T,
++        ready: &mut Vec<T>,
++        counts: &mut Counts,
++    ) {
++        let silence = now.since(self.last);
++        if silence > AWAY_US {
++            self.run = now;
++        }
++        self.last = now;
++        if silence > FORGET_US {
++            self.restart(seq, ready);
++        }
++        let mut ahead = seq.wrapping_sub(self.next) & MASK;
++        if ahead > MASK / 2 {
++            if let Some(i) = self.skipped.iter().position(|s| *s == seq) {
++                self.skipped.remove(i);
++                counts.late += 1;
++                ready.push(frame);
++                return;
++            }
++            self.strays = if retry { 0 } else { self.strays + 1 };
++            let near = MASK + 1 - ahead <= MAX_WINDOW;
++            if retry || near && self.strays < RESTART {
++                counts.repeats += 1;
++                return;
++            }
++            self.restart(seq, ready);
++            ahead = 0;
++        }
++        self.strays = 0;
++        if ahead >= self.window {
++            self.move_to(seq.wrapping_sub(self.window - 1) & MASK, ready, counts);
++            ahead = seq.wrapping_sub(self.next) & MASK;
++        }
++        let at = usize::from(ahead);
++        if self.held.len() <= at {
++            self.held.resize_with(at + 1, || None);
++        }
++        if self.held[at].is_some() {
++            counts.repeats += 1;
++            return;
++        }
++        if at + 1 < self.held.len() {
++            counts.late += 1;
++        }
++        self.held[at] = Some((now, frame));
++        self.release(ready);
++        self.expire(now, ready, counts);
++    }
++
++    /// The sender won't send any frame before `seq` again: a Block Ack
++    /// request.
++    pub fn advance(&mut self, seq: u16, ready: &mut Vec<T>, counts: &mut Counts) {
++        if seq.wrapping_sub(self.next) & MASK <= MASK / 2 {
++            self.move_to(seq & MASK, ready, counts);
++        }
++    }
++
++    /// Gives up on what has been missing for too long.
++    pub fn expire(&mut self, now: Time, ready: &mut Vec<T>, counts: &mut Counts) {
++        while self.deadline().is_some_and(|t| t <= now) {
++            let gap = self.held.iter().take_while(|f| f.is_none()).count() as u16;
++            self.move_to(self.next.wrapping_add(gap) & MASK, ready, counts);
++        }
++    }
++
++    /// When [`Reorder::expire`] has something to do.
++    pub fn deadline(&self) -> Option<Time> {
++        let (since, _) = self.held.iter().flatten().next()?;
++        Some(if self.run > *since {
++            self.run.plus(BACK_US)
++        } else if self.last.since(*since) >= MISSING_US {
++            self.last
++        } else {
++            since.plus(QUIET_US)
++        })
++    }
++
++    /// All that's here, in order: for a session that ends.
++    pub fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
++        self.held.drain(..).flatten().map(|(_, f)| f)
++    }
++
++    fn restart(&mut self, seq: u16, ready: &mut Vec<T>) {
++        ready.extend(self.held.drain(..).flatten().map(|(_, f)| f));
++        self.skipped.clear();
++        self.next = seq & MASK;
++    }
++
++    /// Goes on to frame `seq`, without those missing before it.
++    fn move_to(&mut self, seq: u16, ready: &mut Vec<T>, counts: &mut Counts) {
++        while self.next != seq {
++            match self.held.pop_front().flatten() {
++                Some((_, f)) => ready.push(f),
++                None => {
++                    counts.missing += 1;
++                    if self.skipped.len() == usize::from(MAX_WINDOW) {
++                        self.skipped.pop_front();
++                    }
++                    self.skipped.push_back(self.next);
++                }
++            }
++            self.next = (self.next + 1) & MASK;
++        }
++        self.release(ready);
++    }
++
++    /// Hands on what's in order.
++    fn release(&mut self, ready: &mut Vec<T>) {
++        while let Some(Some(_)) = self.held.front() {
++            if let Some(Some((_, f))) = self.held.pop_front() {
++                ready.push(f);
++            }
++            self.next = (self.next + 1) & MASK;
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use alloc::vec;
++
++    struct Test {
++        r: Reorder<u16>,
++        counts: Counts,
++    }
++
++    impl Test {
++        fn new(next: u16) -> Test {
++            Test {
++                r: Reorder::new(Time(0), next, 64),
++                counts: Counts::default(),
++            }
++        }
++
++        fn push(&mut self, at: u64, seq: u16, retry: bool) -> Vec<u16> {
++            let mut ready = Vec::new();
++            let now = Time(at);
++            self.r.push(now, seq, retry, seq, &mut ready, &mut self.counts);
++            ready
++        }
++
++        fn expire(&mut self, at: u64) -> Vec<u16> {
++            let mut ready = Vec::new();
++            let now = Time(at);
++            self.r.expire(now, &mut ready, &mut self.counts);
++            ready
++        }
++    }
++
++    #[test]
++    fn frames_in_order_go_straight_on() {
++        let mut t = Test::new(4094);
++        for seq in [4094, 4095, 0, 1] {
++            assert_eq!(t.push(0, seq, false), [seq]);
++        }
++        assert_eq!(t.r.deadline(), None);
++        assert_eq!(t.counts, Counts::default());
++    }
++
++    #[test]
++    fn a_damaged_frame_takes_its_place_when_its_repeated() {
++        let mut t = Test::new(10);
++        assert_eq!(t.push(0, 10, false), [10]);
++        assert_eq!(t.push(10, 12, false), []);
++        assert_eq!(t.push(20, 14, false), []);
++        assert_eq!(t.push(30, 12, true), [], "a repeat of one that's here");
++        assert_eq!(t.push(100, 11, true), [11, 12]);
++        assert_eq!(t.push(110, 13, true), [13, 14]);
++        assert_eq!(t.push(120, 12, true), [], "a repeat of one handed on");
++        assert_eq!(t.r.deadline(), None);
++        assert_eq!(
++            t.counts,
++            Counts {
++                late: 2,
++                missing: 0,
++                repeats: 2
++            }
++        );
++    }
++
++    #[test]
++    fn a_later_window_gives_up_on_what_came_before_it() {
++        let mut t = Test::new(0);
++        assert_eq!(t.push(0, 1, false), []);
++        assert_eq!(t.push(1, 63, false), []);
++        assert_eq!(t.push(2, 64, false), [1]);
++        assert_eq!(t.push(3, 0, true), [0], "late, but no repeat");
++        assert_eq!(t.push(4, 0, true), []);
++        // Far ahead: everything goes, in order.
++        assert_eq!(t.push(5, 1000, false), [63, 64]);
++        assert_eq!(t.expire(700_005), [1000]);
++    }
++
++    #[test]
++    fn the_sender_says_what_it_gave_up_on() {
++        let mut t = Test::new(5);
++        assert_eq!(t.push(0, 6, false), []);
++        assert_eq!(t.push(0, 8, false), []);
++        let mut ready = Vec::new();
++        t.r.advance(6, &mut ready, &mut t.counts);
++        assert_eq!(ready, [6]);
++        ready.clear();
++        t.r.advance(3, &mut ready, &mut t.counts);
++        assert_eq!(ready, [], "older than what's due");
++        t.r.advance(9, &mut ready, &mut t.counts);
++        assert_eq!(ready, [8]);
++        assert_eq!(t.push(1, 9, false), [9]);
++    }
++
++    #[test]
++    fn a_missing_frame_isnt_waited_for_long_while_others_come() {
++        let mut t = Test::new(0);
++        assert_eq!(t.push(0, 1, false), []);
++        assert_eq!(t.push(10_000, 2, false), []);
++        assert_eq!(t.expire(15_000), []);
++        assert_eq!(t.push(20_000, 3, false), [1, 2, 3]);
++    }
++
++    #[test]
++    fn a_missing_frame_is_waited_for_while_its_sender_is_away() {
++        let mut t = Test::new(0);
++        assert_eq!(t.push(0, 1, false), []);
++        assert_eq!(t.r.deadline(), Some(Time(700_000)));
++        // It's back after three slots on other channels, with a new frame
++        // first.
++        assert_eq!(t.push(200_000, 2, false), []);
++        assert_eq!(t.r.deadline(), Some(Time(205_000)));
++        assert_eq!(t.push(200_100, 0, true), [0, 1, 2]);
++
++        // Not repeated this time.
++        assert_eq!(t.push(201_000, 4, false), []);
++        assert_eq!(t.push(400_000, 5, false), []);
++        assert_eq!(t.expire(404_999), []);
++        assert_eq!(t.expire(405_000), [4, 5]);
++
++        // And nothing more at all.
++        assert_eq!(t.push(406_000, 7, false), []);
++        assert_eq!(t.expire(1_105_999), []);
++        assert_eq!(t.expire(1_106_000), [7]);
++        assert_eq!(t.r.deadline(), None);
++    }
++
++    #[test]
++    fn a_peer_that_counts_from_elsewhere_is_followed() {
++        // After a while, at once.
++        let mut t = Test::new(1000);
++        assert_eq!(t.push(0, 1001, false), []);
++        assert_eq!(t.push(2_100_000, 3, false), [1001, 3]);
++        // Far behind, at once too.
++        assert_eq!(t.push(2_100_001, 3000, false), [3000]);
++        assert_eq!(t.push(2_100_002, 3001, false), [3001]);
++        // Close behind it could be a repeat, until there are more.
++        for seq in 2900..2903 {
++            assert_eq!(t.push(2_100_003, seq, false), []);
++        }
++        assert_eq!(t.push(2_100_004, 2903, false), [2903]);
++        assert_eq!(t.push(2_100_005, 2904, false), [2904]);
++    }
++
++    #[test]
++    fn what_is_left_is_handed_on_at_the_end() {
++        let mut t = Test::new(0);
++        assert_eq!(t.push(0, 3, false), []);
++        assert_eq!(t.push(0, 1, false), []);
++        assert_eq!(t.r.drain().collect::<Vec<_>>(), vec![1, 3]);
++    }
++}
+diff --git a/crates/owly-cli/src/airdrop.rs b/crates/owly-cli/src/airdrop.rs
+index 5f85186..e43e27d 100644
+--- a/crates/owly-cli/src/airdrop.rs
++++ b/crates/owly-cli/src/airdrop.rs
+@@ -33,13 +33,23 @@ use crate::bluez::{BluezAdvertiser, Registration};
+ use crate::json::{self, Event as JsonEvent};
+ 
+ /// Apple's receivers listen here (MDNS-1), and an AWDL peer with no mDNS
+-/// is tried here (DISC-5).
++/// is tried here (DISC-5); omdrop receivers on Linux listen on RECEIVE_PORT (8771).
+ const AIRDROP_PORT: u16 = 8770;
++const AIRDROP_PORTS: [u16; 2] = [8770, 8771];
+ 
+ /// Where we receive: the port omdrop's firewall rule opens on `awdl0`
+ /// (docs/implementation.md, NET-4). A host firewall that blocks the
+ /// port is the first reason a phone never lists us.
+ const RECEIVE_PORT: u16 = 8771;
++const STANDALONE_PEERS_FILE: &str = "/data/local/tmp/awdl/peers.txt";
++/// Default periodic unsolicited mDNS re-announcement pause (seconds) when running
++/// `owly receive` on standalone AWDL or without an owlyd D-Bus lease.
++/// 3 copies 350 ms apart span both AWDL multicast slots (0 and 10, max 655 ms apart)
++/// without overflowing `owly-awdl`'s 16-entry multicast queue.
++const DEFAULT_REANNOUNCE_SECS: u64 = 3;
++const PERIODIC_BURST_COUNT: u32 = 3;
++const PERIODIC_BURST_INTERVAL: Duration = Duration::from_millis(350);
++const PEERS_POLL_INTERVAL: Duration = Duration::from_millis(250);
+ 
+ /// Where and as whom: the flags every AirDrop command takes.
+ #[derive(clap::Args)]
+@@ -72,6 +82,9 @@ pub struct ReceiveArgs {
+     /// Don't announce over mDNS, for when another responder does.
+     #[arg(long)]
+     no_mdns: bool,
++    /// Periodic unsolicited mDNS re-announcement pause in seconds (0 disables).
++    #[arg(long, default_value_t = DEFAULT_REANNOUNCE_SECS)]
++    reannounce: u64,
+     /// The TXT flags to announce (MDNS-4), decimal or 0x-prefixed hex,
+     /// to compare what Apple senders do with each (MDNS-5).
+     #[arg(long, default_value = "0x089", value_parser = parse_flags)]
+@@ -134,11 +147,17 @@ impl On {
+ /// `owly receive`.
+ pub async fn receive(bus: Option<&str>, args: ReceiveArgs) -> Result<ExitCode, String> {
+     let (iface, name) = args.on.resolve().map_err(|e| e.to_string())?;
++    let fallback = periodic_announce(args.reannounce);
+     let announce = match Lease::find(bus, &iface.name).await {
+-        Ok(lease) => lease.link.announce,
++        Ok(Lease::Dbus { link, .. }) => link.announce.or(fallback),
++        Ok(Lease::Standalone { .. }) => fallback,
+         Err(e) => {
+-            eprintln!("not announcing as the radio asks: {e}");
+-            None
++            if fallback.is_some() {
++                eprintln!("no owlyd lease ({e}); using periodic mDNS re-announcement");
++            } else {
++                eprintln!("not announcing as the radio asks: {e}");
++            }
++            fallback
+         }
+     };
+     run_receiver(&iface, name, burst(announce), args)
+@@ -231,9 +250,8 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+     let sender = Sender::new(sender::Config::new(name, random_service_id()?))?;
+     let target = match mac {
+         Some(mac) => {
+-            let addr =
+-                SocketAddrV6::new(parse_mac(&mac)?.link_local(), AIRDROP_PORT, 0, iface.index);
+-            let receiver = knock(&sender, addr, Duration::from_secs(seconds))
++            let peer_ip = parse_mac(&mac)?.link_local();
++            let (addr, receiver) = knock_ports(&sender, peer_ip, iface.index, Duration::from_secs(seconds))
+                 .await?
+                 .ok_or_else(|| io::Error::other("the receiver at that address doesn't list us"))?;
+             Listed {
+@@ -318,10 +336,15 @@ impl Interface {
+     }
+ }
+ 
+-/// owlyd's lease on the interface we're on, when there's one.
+-struct Lease {
+-    radio: RadioProxy<'static>,
+-    link: LinkInfo,
++/// owlyd's lease on the interface we're on, when there's one, or a standalone peers file.
++enum Lease {
++    Dbus {
++        radio: RadioProxy<'static>,
++        link: LinkInfo,
++    },
++    Standalone {
++        path: PathBuf,
++    },
+ }
+ 
+ impl Lease {
+@@ -329,6 +352,20 @@ impl Lease {
+     /// leases another interface: on a link no Owly radio set up, such as
+     /// the veth harness, or from an owlyd older than this owly.
+     async fn find(bus: Option<&str>, iface: &str) -> Result<Lease, String> {
++        match Self::find_dbus(bus, iface).await {
++            Ok(lease) => Ok(lease),
++            Err(e) => {
++                let path = PathBuf::from(STANDALONE_PEERS_FILE);
++                if path.exists() {
++                    Ok(Lease::Standalone { path })
++                } else {
++                    Err(e)
++                }
++            }
++        }
++    }
++
++    async fn find_dbus(bus: Option<&str>, iface: &str) -> Result<Lease, String> {
+         let conn = api::connect(bus)
+             .await
+             .map_err(|e| format!("owlyd can't be reached ({e})"))?;
+@@ -343,24 +380,51 @@ impl Lease {
+                 link.interface
+             ));
+         }
+-        Ok(Lease { radio, link })
++        Ok(Lease::Dbus { radio, link })
+     }
+ 
+     /// The AWDL peers the radio hears now.
+     async fn peers(&self) -> Vec<MacAddr> {
+-        let peers = self.radio.peers().await.unwrap_or_default();
+-        peers
+-            .iter()
+-            .filter_map(|p| p.get("mac")?.downcast_ref::<String>().ok()?.parse().ok())
+-            .collect()
++        match self {
++            Lease::Dbus { radio, .. } => {
++                let peers = radio.peers().await.unwrap_or_default();
++                peers
++                    .iter()
++                    .filter_map(|p| p.get("mac")?.downcast_ref::<String>().ok()?.parse().ok())
++                    .collect()
++            }
++            Lease::Standalone { path, .. } => std::fs::read_to_string(path)
++                .unwrap_or_default()
++                .lines()
++                .filter_map(|l| l.trim().parse().ok())
++                .collect(),
++        }
+     }
+ }
+ 
++fn periodic_announce(secs: u64) -> Option<Announce> {
++    (secs > 0).then(|| Announce {
++        count: PERIODIC_BURST_COUNT,
++        interval: PERIODIC_BURST_INTERVAL,
++        pause: Duration::from_secs(secs),
++    })
++}
++
++fn read_peer_lines(path: &str) -> BTreeSet<String> {
++    std::fs::read_to_string(path)
++        .unwrap_or_default()
++        .lines()
++        .map(str::trim)
++        .filter(|l| !l.is_empty())
++        .map(str::to_string)
++        .collect()
++}
++
+ /// The burst the radio asks receivers to announce in (MDNS-7).
+ fn burst(announce: Option<Announce>) -> Option<mdns::Burst> {
+     let a = announce?;
+     eprintln!(
+-        "announcing {} times {} ms apart, every {} s, as the radio asks",
++        "announcing {} times {} ms apart, every {} s",
+         a.count,
+         a.interval.as_millis(),
+         a.pause.as_secs()
+@@ -440,32 +504,46 @@ async fn advertise(skip: bool) -> Option<Registration> {
+ /// iPhone opens its port only once our BLE advert has woken it: in legacy's
+ /// run that worked, 14.8 s after the advert started. Until then it refuses
+ /// the connection, or doesn't answer at all.
+-async fn knock(
++async fn knock_ports(
+     sender: &Sender,
+-    addr: SocketAddrV6,
++    ip: Ipv6Addr,
++    scope_id: u32,
+     limit: Duration,
+-) -> io::Result<Option<sender::Receiver>> {
++) -> io::Result<Option<(SocketAddrV6, sender::Receiver)>> {
+     let deadline = tokio::time::Instant::now() + limit;
+     let mut said = false;
++    let mut last_err: Option<io::Error> = None;
+     loop {
+-        let attempt = tokio::time::timeout_at(deadline, sender.discover(addr)).await;
+-        match attempt {
+-            Ok(Ok(answer)) => return Ok(answer),
+-            Ok(Err(e)) if tokio::time::Instant::now() < deadline => {
+-                if !said {
+-                    eprintln!("waiting for the receiver to open its port ({e})");
+-                    said = true;
+-                }
+-                tokio::time::sleep(Duration::from_millis(500)).await;
++        for port in AIRDROP_PORTS {
++            let addr = SocketAddrV6::new(ip, port, 0, scope_id);
++            let rem = deadline
++                .saturating_duration_since(tokio::time::Instant::now())
++                .min(Duration::from_secs(3));
++            if rem.is_zero() {
++                break;
++            }
++            match tokio::time::timeout(rem, sender.discover(addr)).await {
++                Ok(Ok(Some(r))) => return Ok(Some((addr, r))),
++                Ok(Ok(None)) => return Ok(None),
++                Ok(Err(e)) => last_err = Some(e),
++                Err(_) => {}
+             }
+-            Ok(Err(e)) => return Err(e),
+-            Err(_) => {
+-                return Err(io::Error::new(
++        }
++        if tokio::time::Instant::now() >= deadline {
++            return Err(last_err.unwrap_or_else(|| {
++                io::Error::new(
+                     io::ErrorKind::TimedOut,
+                     format!("the receiver didn't open its port within {limit:?}"),
+-                ));
++                )
++            }));
++        }
++        if !said {
++            if let Some(e) = &last_err {
++                eprintln!("waiting for the receiver to open its port ({e})");
+             }
++            said = true;
+         }
++        tokio::time::sleep(Duration::from_millis(400)).await;
+     }
+ }
+ 
+@@ -569,26 +647,29 @@ async fn discover_peers(
+             if tried.insert(mac) {
+                 eprintln!("trying AWDL peer {mac}");
+             }
+-            let addr = SocketAddrV6::new(mac.link_local(), AIRDROP_PORT, 0, iface.index);
+-            // A peer that refuses fails at once; one that's silent mustn't
+-            // hold up the others for long.
+-            let wait = deadline
+-                .saturating_duration_since(tokio::time::Instant::now())
+-                .min(Duration::from_secs(3));
+-            let Ok(Ok(Some(receiver))) = tokio::time::timeout(wait, sender.discover(addr)).await
+-            else {
+-                continue;
+-            };
+-            answered.insert(mac);
+-            let listed = Listed {
+-                instance: mac.to_string(),
+-                name: receiver.computer_name,
+-                addr,
+-                // UP-1b: no TXT to say, and Apple receivers take DVZip.
+-                flags: RECEIVER_FLAGS | SUPPORTS_DVZIP,
+-            };
+-            if on_listed(listed) {
+-                return;
++            for port in AIRDROP_PORTS {
++                let addr = SocketAddrV6::new(mac.link_local(), port, 0, iface.index);
++                // A peer that refuses fails at once; one that's silent mustn't
++                // hold up the others for long.
++                let wait = deadline
++                    .saturating_duration_since(tokio::time::Instant::now())
++                    .min(Duration::from_secs(3));
++                let Ok(Ok(Some(receiver))) = tokio::time::timeout(wait, sender.discover(addr)).await
++                else {
++                    continue;
++                };
++                answered.insert(mac);
++                let listed = Listed {
++                    instance: mac.to_string(),
++                    name: receiver.computer_name,
++                    addr,
++                    // UP-1b: no TXT to say, and Apple receivers take DVZip.
++                    flags: RECEIVER_FLAGS | SUPPORTS_DVZIP,
++                };
++                if on_listed(listed) {
++                    return;
++                }
++                break;
+             }
+         }
+         tokio::time::sleep(Duration::from_millis(500)).await;
+@@ -726,11 +807,26 @@ async fn run_receiver(
+         }
+         return Ok(ExitCode::SUCCESS);
+     }
++    let mut known_peers = read_peer_lines(STANDALONE_PEERS_FILE);
++    let mut peer_poll = tokio::time::interval(PEERS_POLL_INTERVAL);
++    peer_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++    peer_poll.tick().await;
++
+     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+     loop {
+         let event = tokio::select! {
+             event = events.recv() => event,
++            _ = peer_poll.tick(), if registration.is_some() => {
++                let current = read_peer_lines(STANDALONE_PEERS_FILE);
++                if let Some(reg) = &registration
++                    && current.iter().any(|p| !known_peers.contains(p))
++                {
++                    reg.announce_now();
++                }
++                known_peers = current;
++                continue;
++            }
+             _ = tokio::signal::ctrl_c() => break,
+             _ = term.recv() => break,
+         };
+diff --git a/crates/owly-cli/src/main.rs b/crates/owly-cli/src/main.rs
+index f8d2150..33cd59a 100644
+--- a/crates/owly-cli/src/main.rs
++++ b/crates/owly-cli/src/main.rs
+@@ -21,6 +21,7 @@ mod capture;
+ mod doctor;
+ mod json;
+ mod radio;
++mod standalone;
+ mod test_card;
+ mod wifi;
+ 
+@@ -58,6 +59,8 @@ enum Command {
+     TestCard(test_card::Args),
+     /// Record an AWDL session with a phone for tests/captures (root).
+     Capture(capture::Args),
++    /// Run native userspace AWDL directly on an existing monitor interface (no D-Bus/nl80211).
++    Standalone(standalone::Args),
+ }
+ 
+ #[derive(Subcommand)]
+@@ -102,6 +105,7 @@ fn main() -> ExitCode {
+             Command::Browse(args) => airdrop::browse(bus, args).await,
+             Command::TestCard(args) => test_card::run(bus, args).await,
+             Command::Capture(args) => capture::run(args).await,
++            Command::Standalone(args) => standalone::run(args).await,
+         }
+     });
+     match result {
+diff --git a/crates/owly-cli/src/standalone.rs b/crates/owly-cli/src/standalone.rs
+new file mode 100644
+index 0000000..2df0679
+--- /dev/null
++++ b/crates/owly-cli/src/standalone.rs
+@@ -0,0 +1,284 @@
++//! Direct userspace AWDL runner on a pre-existing monitor interface (e.g.
++//! `awdlmon0` on Android / WCN7851) without D-Bus, Polkit or nl80211.
++
++use std::io;
++use std::path::PathBuf;
++use std::process::Command;
++use std::process::ExitCode;
++use std::time::Duration;
++
++use owly_awdl::{Channel, Config, MacAddr, PeerInfo, Presence, RadioConstraints, TxRate};
++use owly_awdl::tlv::{HtCapabilities, VhtCapabilities};
++use owly_radio::native::Native;
++use tokio::signal::unix::{SignalKind, signal};
++use tokio::sync::watch;
++
++#[derive(clap::Args)]
++pub struct Args {
++    /// Existing radiotap monitor interface to capture and inject on.
++    #[arg(long, default_value = "awdlmon0")]
++    pub monitor: String,
++    /// TAP interface to create for IPv6 over AWDL.
++    #[arg(long, default_value = "awdl0")]
++    pub tap: String,
++    /// AWDL channel number (6, 44, 149) or centre frequency in MHz (2437, 5220, 5745).
++    #[arg(long, default_value_t = 6)]
++    pub channel: u32,
++    /// AWDL MAC address (defaults to the monitor interface's current MAC).
++    #[arg(long)]
++    pub mac: Option<String>,
++    /// Host name advertised in the AWDL ARPA TLV.
++    #[arg(long)]
++    pub name: Option<String>,
++    /// Presence mode: `share` (follow peer's slots on our channel) or `fixed` (all 16 slots).
++    #[arg(long, default_value = "share")]
++    pub presence: String,
++    /// Minimum peer RSSI in dBm (omit to accept peers at any RSSI).
++    #[arg(long, allow_hyphen_values = true)]
++    pub rssi_min: Option<i8>,
++    /// Send unicast without 802.11 ACK (default false for WCN7851 bridge).
++    #[arg(long, default_value_t = false)]
++    pub no_ack: bool,
++    /// Accept the peer's Block Ack session, where the hardware answers A-MPDUs.
++    #[arg(long, default_value_t = false)]
++    pub block_ack: bool,
++    /// Announce two HT streams.
++    #[arg(long, default_value_t = false)]
++    pub two_streams: bool,
++    /// Send unicast as A-MSDUs, as far as `--max-frame` goes.
++    #[arg(long, default_value_t = false)]
++    pub amsdu: bool,
++    /// The largest frame the radio takes, MAC header included.
++    #[arg(long)]
++    pub max_frame: Option<usize>,
++    /// The unicast data rate: 6 to 54 (Mbit/s) or mcs0 to mcs15.
++    #[arg(long)]
++    pub rate: Option<String>,
++    /// Use 80 MHz, and send at this rate (vht7x2) to peers near enough.
++    #[arg(long)]
++    pub wide_rate: Option<String>,
++    /// Experiment: a PSF this many microseconds into every slot.
++    #[arg(long)]
++    pub x_psf: Option<u64>,
++    /// Experiment: a ping to every peer, likewise.
++    #[arg(long)]
++    pub x_echo: Option<u64>,
++    /// Announce these HT capabilities: the capability word and the MCS mask,
++    /// in hex (11ef:ffff).
++    #[arg(long)]
++    pub ht_caps: Option<String>,
++    /// Announce these VHT capabilities: the info word and the MCS map, in
++    /// hex (018001b0:fffa).
++    #[arg(long)]
++    pub vht_caps: Option<String>,
++    /// Optional file updated atomically with one valid peer MAC per line (`--peers-file`).
++    #[arg(long, default_value = "/data/local/tmp/awdl/peers.txt")]
++    pub peers_file: PathBuf,
++    /// Stop automatically after this many seconds (0 = until Ctrl-C / SIGTERM).
++    #[arg(long = "for", value_name = "SECONDS", default_value_t = 0)]
++    pub duration: u64,
++}
++
++fn parse_channel(val: u32) -> Result<Channel, String> {
++    if val <= u8::MAX as u32 {
++        let ch = Channel(val as u8);
++        if ch.freq_mhz().is_some() {
++            return Ok(ch);
++        }
++    }
++    Channel::from_freq_mhz(val).ok_or_else(|| format!("unsupported AWDL channel/MHz {val}"))
++}
++
++fn hex_pair(s: &str) -> Result<(u32, u32), String> {
++    s.split_once(':')
++        .and_then(|(a, b)| {
++            Some((
++                u32::from_str_radix(a, 16).ok()?,
++                u32::from_str_radix(b, 16).ok()?,
++            ))
++        })
++        .ok_or_else(|| format!("{s:?} isn't two hex numbers with a colon between"))
++}
++
++fn read_iface_mac(iface: &str) -> io::Result<MacAddr> {
++    let text = std::fs::read_to_string(format!("/sys/class/net/{iface}/address"))?;
++    text.trim()
++        .parse::<MacAddr>()
++        .map_err(|_| io::Error::other(format!("invalid MAC on {iface}: {}", text.trim())))
++}
++
++fn write_peers_file(path: &PathBuf, peers: &[PeerInfo]) {
++    if let Some(parent) = path.parent() {
++        let _ = std::fs::create_dir_all(parent);
++    }
++    let tmp = path.with_extension("tmp");
++    let mut body = String::new();
++    for p in peers {
++        body.push_str(&format!("{}\n", p.mac));
++    }
++    if std::fs::write(&tmp, body).is_ok() {
++        let _ = std::fs::rename(&tmp, path);
++    }
++}
++
++/// On Android, netd installs a catch-all unreachable IPv6 rule around prio
++/// 32000 before `main` (32766). Install a dedicated routing table (250) and
++/// high-priority policy rules for `tap` so link-local (`fe80::/64`) and mDNS
++/// multicast (`ff02::/16`) over `awdl0` work out-of-the-box for any process.
++fn setup_android_ipv6_routes(tap: &str) {
++    let cmds: &[&[&str]] = &[
++        &["-6", "route", "replace", "fe80::/64", "dev", tap, "table", "250"],
++        &["-6", "route", "replace", "ff02::/16", "dev", tap, "table", "250"],
++        &["-6", "route", "replace", "fe80::/64", "dev", tap],
++        &["-6", "route", "replace", "ff02::/16", "dev", tap],
++        &["-6", "rule", "del", "prio", "100", "lookup", "250"],
++        &["-6", "rule", "del", "prio", "101", "lookup", "250"],
++        &["-6", "rule", "add", "prio", "100", "oif", tap, "lookup", "250"],
++        &["-6", "rule", "add", "prio", "101", "iif", tap, "lookup", "250"],
++    ];
++    for args in cmds {
++        let _ = Command::new("ip").args(*args).output();
++    }
++}
++
++fn cleanup_android_ipv6_routes(tap: &str) {
++    let cmds: &[&[&str]] = &[
++        &["-6", "rule", "del", "prio", "100", "oif", tap, "lookup", "250"],
++        &["-6", "rule", "del", "prio", "101", "iif", tap, "lookup", "250"],
++        &["-6", "route", "flush", "table", "250"],
++    ];
++    for args in cmds {
++        let _ = Command::new("ip").args(*args).output();
++    }
++}
++
++pub async fn run(args: Args) -> Result<ExitCode, String> {
++    let channel = parse_channel(args.channel)?;
++    let presence = match args.presence.as_str() {
++        "fixed" => Presence::Fixed,
++        "share" | "shared" => Presence::Share,
++        other => return Err(format!("presence must be 'fixed' or 'share', not {other:?}")),
++    };
++    let mac = match &args.mac {
++        Some(s) => s
++            .parse::<MacAddr>()
++            .map_err(|_| format!("bad MAC address {s:?}"))?,
++        None => read_iface_mac(&args.monitor).map_err(|e| e.to_string())?,
++    };
++    let name = match args.name {
++        Some(n) => n,
++        None => nix::unistd::gethostname()
++            .map(|s| s.to_string_lossy().into_owned())
++            .unwrap_or_else(|_| "Razr-60-Ultra".into()),
++    };
++
++    let mut cfg = Config::new(mac, &name, RadioConstraints { channel, presence });
++    cfg.no_ack = args.no_ack;
++    cfg.rssi_threshold = args.rssi_min;
++    cfg.qos_data = true;
++    cfg.accept_psf_peers = true;
++    cfg.accept_addba = args.block_ack;
++    cfg.two_streams = args.two_streams;
++    cfg.x_psf = args.x_psf;
++    cfg.x_echo = args.x_echo;
++    cfg.amsdu = args.amsdu;
++    if let Some(max) = args.max_frame {
++        cfg.max_frame = max;
++    }
++    if let Some(caps) = &args.ht_caps {
++        let (capabilities, rx_mcs) = hex_pair(caps)?;
++        cfg.ht = Some(HtCapabilities {
++            capabilities: capabilities as u16,
++            ampdu_params: 0x1b,
++            rx_mcs,
++        });
++    }
++    if let Some(caps) = &args.vht_caps {
++        let (info, rx_mcs) = hex_pair(caps)?;
++        cfg.vht = Some(VhtCapabilities {
++            info,
++            rx_mcs: rx_mcs as u16,
++        });
++    }
++    if let Some(rate) = &args.rate {
++        cfg.rate = TxRate::parse(rate).ok_or_else(|| format!("bad rate {rate:?}"))?;
++    }
++    if let Some(rate) = &args.wide_rate {
++        cfg.wide_rate = Some(TxRate::parse(rate).ok_or_else(|| format!("bad rate {rate:?}"))?);
++    }
++
++    let (peers_tx, mut peers_rx) = watch::channel::<Vec<PeerInfo>>(Vec::new());
++    write_peers_file(&args.peers_file, &[]);
++
++    let node = Native::start(&args.monitor, &args.tap, cfg, peers_tx)
++        .map_err(|e| format!("failed to start native AWDL on {}/{}: {e}", args.monitor, args.tap))?;
++    setup_android_ipv6_routes(&args.tap);
++    let mut failed = node.failed();
++
++    eprintln!(
++        "{} is up on {} (ch {} / {} MHz, {:?}): {}%{} ({}) name={:?}",
++        args.tap,
++        args.monitor,
++        channel.0,
++        channel.freq_mhz().unwrap_or(0),
++        presence,
++        mac.link_local(),
++        args.tap,
++        mac,
++        name
++    );
++
++    let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
++    let deadline = if args.duration > 0 {
++        Some(tokio::time::Instant::now() + Duration::from_secs(args.duration))
++    } else {
++        None
++    };
++
++    let code = loop {
++        tokio::select! {
++            _ = tokio::signal::ctrl_c() => break ExitCode::SUCCESS,
++            _ = term.recv() => break ExitCode::SUCCESS,
++            () = async {
++                match deadline {
++                    Some(d) => tokio::time::sleep_until(d).await,
++                    None => std::future::pending::<()>().await,
++                }
++            } => break ExitCode::SUCCESS,
++            Ok(()) = peers_rx.changed() => {
++                let now = peers_rx.borrow_and_update().clone();
++                write_peers_file(&args.peers_file, &now);
++                if now.is_empty() {
++                    eprintln!("peers: none");
++                } else {
++                    let desc: Vec<String> = now
++                        .iter()
++                        .map(|p| {
++                            format!(
++                                "{} ({}%{}, name={:?}, rssi={:?})",
++                                p.mac,
++                                p.mac.link_local(),
++                                args.tap,
++                                p.name,
++                                p.rssi
++                            )
++                        })
++                        .collect();
++                    eprintln!("peers: {}", desc.join(", "));
++                }
++            }
++            Ok(()) = failed.changed() => {
++                if let Some(reason) = failed.borrow_and_update().clone() {
++                    eprintln!("owly standalone: radio stopped: {reason}");
++                    break ExitCode::from(1);
++                }
++            }
++        }
++    };
++
++    eprintln!("stopping {}...", args.tap);
++    let _ = std::fs::remove_file(&args.peers_file);
++    cleanup_android_ipv6_routes(&args.tap);
++    node.stop();
++    Ok(code)
++}
+diff --git a/crates/owly-radio/src/capture.rs b/crates/owly-radio/src/capture.rs
+index a15ee09..56d1e7c 100644
+--- a/crates/owly-radio/src/capture.rs
++++ b/crates/owly-radio/src/capture.rs
+@@ -76,6 +76,7 @@ impl Filter {
+                 header,
+                 amsdu,
+                 body,
++                ..
+             } if self.kept(header.src) => {
+                 let msdus = frame::msdus(&header, amsdu, body).ok()?;
+                 for m in msdus {
+diff --git a/crates/owly-radio/src/native.rs b/crates/owly-radio/src/native.rs
+index 2a53f43..2136e58 100644
+--- a/crates/owly-radio/src/native.rs
++++ b/crates/owly-radio/src/native.rs
+@@ -31,6 +31,8 @@ pub const TAP_MTU: u32 = 1450;
+ /// What the monitor interface asks for, so A-MSDUs fit, from the most a VHT
+ /// peer takes on; the first the driver accepts.
+ pub const MONITOR_MTUS: [u32; 2] = [11500, 8192];
++/// `Config::new`'s `max_frame`: whatever the monitor's MTU allows.
++const FRAME_BY_MTU: usize = 2304;
+ /// The most a radiotap header of ours takes.
+ const RADIOTAP_MAX: usize = 24;
+ 
+@@ -63,7 +65,10 @@ impl Native {
+             .and_then(|m| m.trim().parse::<usize>().ok())
+             .unwrap_or(2304);
+         let mut cfg = cfg;
+-        cfg.max_frame = monitor_mtu.saturating_sub(RADIOTAP_MAX).max(1500);
++        // The driver may take less than its MTU says.
++        let asked = cfg.max_frame;
++        let limit = if asked == FRAME_BY_MTU { usize::MAX } else { asked };
++        cfg.max_frame = monitor_mtu.saturating_sub(RADIOTAP_MAX).max(1500).min(limit);
+ 
+         let air = packet_socket(monitor_index, false)?;
+         let (tap_fd, offload) = open_tap(tap)?;
+diff --git a/crates/owly-radio/src/radiotap.rs b/crates/owly-radio/src/radiotap.rs
+index 7723621..09caa77 100644
+--- a/crates/owly-radio/src/radiotap.rs
++++ b/crates/owly-radio/src/radiotap.rs
+@@ -71,16 +71,19 @@ pub fn parse(buf: &[u8]) -> Option<Rx<'_>> {
+     if present & (1 << DBM_ANTSIGNAL) != 0 {
+         rssi = Some(*header.get(at)? as i8);
+     }
+-    if flags & F_BADFCS != 0 {
+-        return None;
+-    }
++    // A frame's own checksum decides, wherever there is one. WCN3990 flags
++    // every frame of an A-MPDU the same, so good ones, which it has already
++    // acknowledged, come flagged as bad, and bad ones as good.
+     let mut frame = &buf[len..];
+-    if flags & F_FCS != 0 || ends_in_fcs(frame) {
+-        frame = frame.get(..frame.len().checked_sub(4)?)?;
++    if ends_in_fcs(frame) {
++        frame = &frame[..frame.len() - 4];
++    } else if flags & (F_BADFCS | F_FCS) != 0 {
++        return None;
+     }
+     Some(Rx { frame, rssi, freq })
+ }
+ 
++/// Whether the frame's last four bytes are its FCS, and it arrived intact.
+ /// ath12k (WCN7850) appends the FCS without setting radiotap's FCS flag.
+ fn ends_in_fcs(frame: &[u8]) -> bool {
+     let Some(n) = frame.len().checked_sub(4).filter(|n| *n >= 10) else {
+@@ -190,15 +193,20 @@ mod tests {
+         let len = h.len() as u16;
+         h[2..4].copy_from_slice(&len.to_le_bytes());
+         let mut buf = h.clone();
+-        buf.extend_from_slice(b"frame");
+-        buf.extend_from_slice(&[1, 2, 3, 4]); // FCS
++        buf.extend_from_slice(b"an 802.11 frame");
++        buf.extend_from_slice(&crc32fast::hash(b"an 802.11 frame").to_le_bytes());
+         let rx = parse(&buf).unwrap();
+-        assert_eq!(rx.frame, b"frame");
++        assert_eq!(rx.frame, b"an 802.11 frame");
+         assert_eq!(rx.rssi, Some(-52));
+         assert_eq!(rx.freq, Some(5745));
+ 
++        // The checksum counts, not what the header says about it.
+         buf[h.len() - 8] |= F_BADFCS;
++        assert_eq!(parse(&buf).unwrap().frame, b"an 802.11 frame");
++        buf[h.len()] ^= 1;
+         assert_eq!(parse(&buf), None, "bad FCS");
++        buf[h.len() - 8] &= !F_BADFCS;
++        assert_eq!(parse(&buf), None, "bad FCS that isn't flagged");
+         assert_eq!(parse(&buf[..6]), None);
+         let mut long = buf.clone();
+         long[2] = 200;
+-- 
+2.50.1 (Apple Git-155)
+

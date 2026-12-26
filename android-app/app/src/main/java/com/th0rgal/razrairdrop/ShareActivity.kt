@@ -31,6 +31,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -46,27 +47,35 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.th0rgal.razrairdrop.ui.theme.LocalOrbPalette
 import com.th0rgal.razrairdrop.ui.theme.RazrAirDropTheme
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 private sealed interface SharePayload {
     data class Files(val uris: List<Uri>, val displayNames: List<String>) : SharePayload
+    data class Text(val text: String) : SharePayload
     data class Link(val url: String) : SharePayload
     data object Empty : SharePayload
 }
+
+/** Devices can be tapped as soon as they turn up; this is when we stop looking for more. */
+private const val SEARCH_SECONDS = 30
 
 /** Transfer state for a single peer cell in the AirDrop grid. */
 private enum class PeerState { IDLE, SENDING, SENT, FAILED }
 
 class ShareActivity : ComponentActivity() {
 
-    /** Set to null once AirDropTransferService has taken ownership (so onDestroy doesn't double-delete). */
-    private var stagingDir: File? = null
-    /** True while a service-owned transfer is in-flight (don't clean up on destroy). */
-    private var transferHandedOff = false
+    private var radio: AirDropRadio.Lease? = null
+
+    /** Puts the phone in AirDrop mode, if it isn't already. */
+    private suspend fun connect(): AirDropState {
+        val lease = AirDropRadio.lease()
+        radio?.close()
+        radio = lease
+        return lease.state()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,6 +85,7 @@ class ShareActivity : ComponentActivity() {
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         }
 
+        ShareFiles.deleteStale(this)
         val payload = extractPayload(intent)
         AirDropBleWake.setShareActive(this, true)
         AirDropController.readCachedState()?.let { state ->
@@ -102,21 +112,31 @@ class ShareActivity : ComponentActivity() {
             RazrAirDropTheme(darkTheme = useDark) {
                 ShareSheetScreen(
                     payload = payload,
-                    stageFiles = { uris -> stageContentUris(uris) },
-                    onHandOffToService = { peer, filePaths, url ->
-                        transferHandedOff = true
-                        val dir = stagingDir   // service takes ownership
-                        stagingDir = null
-                        if (filePaths != null) {
-                            AirDropTransferService.startSend(this, peer, filePaths, dir)
-                        } else if (url != null) {
-                            AirDropTransferService.startSendUrl(this, peer, url, dir)
-                        }
-                    },
+                    connect = ::connect,
+                    onSend = { peer -> send(peer, payload) },
                     onDismiss = { finish() },
                 )
             }
         }
+    }
+
+    /** Hands it all to the service, so this can close at once. */
+    private fun send(peer: AirDropPeer, payload: SharePayload) {
+        when (payload) {
+            is SharePayload.Files -> AirDropTransferService.startSend(this, peer, payload.uris, payload.displayNames)
+            is SharePayload.Text -> AirDropTransferService.startSendText(this, peer, payload.text)
+            is SharePayload.Link -> AirDropTransferService.startSendUrl(this, peer, payload.url)
+            SharePayload.Empty -> {}
+        }
+    }
+
+    /** The phone has no Wi-Fi while this is open, so it doesn't stay in the background. */
+    override fun onStop() {
+        super.onStop()
+        if (isChangingConfigurations) return
+        // onDestroy may take its time. The service has its own lease.
+        radio?.close()
+        finish()
     }
 
     override fun onDestroy() {
@@ -125,14 +145,7 @@ class ShareActivity : ComponentActivity() {
             AirDropBleWake.setDiscoverableActive(this, state.discoverable)
         }
         AirDropBleWake.setShareActive(this, false)
-        if (!transferHandedOff) {
-            // Service hasn't taken over — clean up ourselves
-            val dirToClean = stagingDir
-            CoroutineScope(Dispatchers.IO).launch {
-                runCatching { dirToClean?.deleteRecursively() }
-                AirDropController.releaseRadio()
-            }
-        }
+        radio?.close()
     }
 
     private fun extractPayload(intent: Intent?): SharePayload {
@@ -147,11 +160,7 @@ class ShareActivity : ComponentActivity() {
                     if (text.startsWith("http://") || text.startsWith("https://")) {
                         SharePayload.Link(text)
                     } else if (text.isNotBlank()) {
-                        // Stage plain text snippet as a .txt file
-                        val dir = File(cacheDir, "share-${System.currentTimeMillis()}").apply { mkdirs() }
-                        stagingDir = dir
-                        val txtFile = File(dir, "shared-note.txt").apply { writeText(text) }
-                        SharePayload.Files(listOf(Uri.fromFile(txtFile)), listOf("shared-note.txt"))
+                        SharePayload.Text(text)
                     } else {
                         SharePayload.Empty
                     }
@@ -202,41 +211,6 @@ class ShareActivity : ComponentActivity() {
         }
         return uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "shared-file" } ?: "shared-file"
     }
-
-    private suspend fun stageContentUris(uris: List<Uri>): List<String> = withContext(Dispatchers.IO) {
-        val dir = File(cacheDir, "airdrop-stage-${System.currentTimeMillis()}").apply { mkdirs() }
-        stagingDir = dir
-        val usedNames = hashSetOf<String>()
-        buildList {
-            for (uri in uris) {
-                if (uri.scheme == "file" && uri.path != null) {
-                    add(uri.path!!)
-                    continue
-                }
-                val rawName = queryDisplayName(uri)
-                    .replace(Regex("[/\\\\\u0000]"), "_")
-                    .ifBlank { "file" }
-                var safeName = rawName
-                var n = 2
-                while (!usedNames.add(safeName)) {
-                    val dot = rawName.lastIndexOf('.')
-                    safeName = if (dot > 0) {
-                        "${rawName.substring(0, dot)}_$n${rawName.substring(dot)}"
-                    } else {
-                        "${rawName}_$n"
-                    }
-                    n++
-                }
-                val outFile = File(dir, safeName)
-                contentResolver.openInputStream(uri)?.use { input ->
-                    outFile.outputStream().use { output -> input.copyTo(output) }
-                }
-                if (outFile.exists()) {
-                    add(outFile.absolutePath)
-                }
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -248,8 +222,8 @@ class ShareActivity : ComponentActivity() {
 @Composable
 private fun ShareSheetScreen(
     payload: SharePayload,
-    stageFiles: suspend (List<Uri>) -> List<String>,
-    onHandOffToService: (peer: AirDropPeer, filePaths: List<String>?, url: String?) -> Unit,
+    connect: suspend () -> AirDropState,
+    onSend: (AirDropPeer) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val palette = LocalOrbPalette.current
@@ -262,21 +236,21 @@ private fun ShareSheetScreen(
     var peerStates by remember { mutableStateOf<Map<String, PeerState>>(emptyMap()) }
     var transferStarted by remember { mutableStateOf(false) }
 
+    var search by remember { mutableStateOf<Job?>(null) }
+
     fun scanPeers() {
-        scope.launch {
+        search?.cancel()
+        search = scope.launch {
             scanning = true
             problem = null
-            val state = AirDropController.ensureRadio()
-            AirDropBleWake.setDiscoverableActive(context, state.discoverable)
-            if (!state.moduleInstalled || !state.rootAvailable) {
+            peers = emptyList()
+            peerStates = emptyMap()
+            val state = connect()
+            if (state.radioRunning) {
+                AirDropController.search(context, SEARCH_SECONDS).collect { peers = it }
+            } else {
                 problem = state.lastError.ifBlank { "AirDrop isn't available on this phone" }
-                scanning = false
-                return@launch
             }
-            val (found, err) = AirDropController.browse(5)
-            peers = found
-            peerStates = found.associate { it.id to PeerState.IDLE }
-            if (found.isEmpty() && err != null) problem = err
             scanning = false
         }
     }
@@ -419,32 +393,38 @@ private fun ShareSheetScreen(
                     ) {
                         peers.forEach { peer ->
                             val state = peerStates[peer.id] ?: PeerState.IDLE
-                            val canTap = !scanning && !transferStarted &&
+                            val available = peer.discoveredViaAirDrop
+                            val canTap = available && !transferStarted &&
                                 peerStates.values.none { it == PeerState.SENDING } &&
                                 state == PeerState.IDLE && payload !is SharePayload.Empty
                             DeviceCell(
                                 peer = peer,
                                 state = state,
                                 clickable = canTap,
+                                available = available,
                                 modifier = Modifier.weight(1f),
                                 onClick = {
-                                    scope.launch {
-                                        peerStates = peerStates + (peer.id to PeerState.SENDING)
-                                        val filePaths: List<String>?
-                                        val url: String?
-                                        when (payload) {
-                                            is SharePayload.Files -> { filePaths = stageFiles(payload.uris); url = null }
-                                            is SharePayload.Link -> { filePaths = null; url = payload.url }
-                                            SharePayload.Empty -> { filePaths = null; url = null }
-                                        }
-                                        onHandOffToService(peer, filePaths, url)
-                                        transferStarted = true
-                                    }
+                                    search?.cancel()
+                                    scanning = false
+                                    peerStates = peerStates + (peer.id to PeerState.SENDING)
+                                    onSend(peer)
+                                    transferStarted = true
                                 },
                             )
                         }
                         // pad the last row so cells keep the same width
                         repeat((4 - peers.size % 4) % 4) { Spacer(Modifier.weight(1f)) }
+                    }
+                    if (peers.any { !it.discoveredViaAirDrop }) {
+                        Text(
+                            text = "Dimmed devices only accept AirDrop from their contacts. Ask the owner to set AirDrop to Everyone for 10 minutes, then search again.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.fgMuted,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 32.dp, end = 32.dp, top = 16.dp),
+                        )
                     }
                 }
             }
@@ -477,6 +457,7 @@ private fun PayloadPreview(payload: SharePayload) {
             if (payload.displayNames.size == 1) "1 file" else "${payload.displayNames.size} files",
             Icons.Rounded.InsertDriveFile,
         )
+        is SharePayload.Text -> Triple(ShareFiles.TEXT_NAME, payload.text, Icons.Rounded.InsertDriveFile)
         is SharePayload.Link -> Triple(
             Uri.parse(payload.url).host ?: payload.url,
             payload.url,
@@ -542,6 +523,7 @@ private fun DeviceCell(
     peer: AirDropPeer,
     state: PeerState,
     clickable: Boolean,
+    available: Boolean = true,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
@@ -552,6 +534,7 @@ private fun DeviceCell(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = modifier
+            .alpha(if (available) 1f else 0.45f)
             .clip(RoundedCornerShape(16.dp))
             .clickable(enabled = clickable, onClick = onClick)
             .padding(vertical = 6.dp),
@@ -594,7 +577,7 @@ private fun DeviceCell(
             }
         }
         Text(
-            text = peer.displayTitle,
+            text = if (available) peer.displayTitle else peer.name.ifBlank { "Unknown device" },
             style = MaterialTheme.typography.bodySmall,
             fontWeight = FontWeight.Medium,
             color = palette.fgStrong,
@@ -606,7 +589,7 @@ private fun DeviceCell(
             PeerState.SENDING -> "Sending…"
             PeerState.SENT -> "Sent"
             PeerState.FAILED -> "Failed"
-            PeerState.IDLE -> ""
+            PeerState.IDLE -> if (available) "" else "Contacts only"
         }
         if (caption.isNotEmpty()) {
             Text(

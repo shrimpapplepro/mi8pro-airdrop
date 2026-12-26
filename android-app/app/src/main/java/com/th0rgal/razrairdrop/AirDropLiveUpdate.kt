@@ -25,6 +25,7 @@ import androidx.annotation.RequiresApi
 object AirDropLiveUpdate {
     private const val TAG = "AirDropLive"
     const val NOTIF_ID = 8790
+    private const val FAILED_ID = 8791
     private const val CH_LIVE = "airdrop_live"
     private const val CH_ASK = "airdrop_live_ask"
     private const val BLUE = 0xFF0A84FF.toInt()
@@ -32,34 +33,48 @@ object AirDropLiveUpdate {
 
     val supported: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA
 
-    /** Last data shown, so Accept from the notification can continue with the same sender. */
-    @Volatile private var last: AirDropIslandOverlay.IslandData? = null
-
     fun show(context: Context, data: AirDropIslandOverlay.IslandData) {
         if (!supported) return
         val ctx = context.applicationContext
         val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
         if (data.stage == AirDropIslandOverlay.Stage.HIDDEN) { hide(ctx); return }
-        last = data
         runCatching { nm.notify(NOTIF_ID, build(ctx, data)) }
             .onFailure { Log.w(TAG, "notify failed", it) }
     }
 
-    /** Track the request without posting (the pill's card is showing the prompt). */
-    fun remember(data: AirDropIslandOverlay.IslandData) { last = data }
-
-    fun hide(context: Context) {
-        last = null
-        context.getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ID)
+    /** Replace the Live Update with a plain, dismissable notification, such as "Couldn't send to …". */
+    fun failed(context: Context, title: String, reason: String) {
+        if (!supported) return
+        val ctx = context.applicationContext
+        val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
+        ensureChannels(ctx)
+        val open = PendingIntent.getActivity(
+            ctx, 0,
+            Intent(ctx, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val n = Notification.Builder(ctx, CH_LIVE)
+            .setSmallIcon(Icon.createWithResource(ctx, R.drawable.ic_qs_airdrop))
+            .setColor(0xFFFF453A.toInt())
+            .setContentTitle(title)
+            .setContentText(reason)
+            .setStyle(Notification.BigTextStyle().bigText(reason))
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setCategory(Notification.CATEGORY_ERROR)
+            .build()
+        nm.cancel(NOTIF_ID)
+        nm.notify(FAILED_ID, n)
     }
 
-    /** User accepted from the notification: switch to an indeterminate "Receiving…" bar. */
-    fun accepted(context: Context) {
-        val prev = last ?: AirDropIslandOverlay.IslandData()
-        show(
-            context,
-            prev.copy(stage = AirDropIslandOverlay.Stage.TRANSFER, progress = -1, detail = "Receiving…"),
-        )
+    /** Another transfer starts: how the last one failed is old news. */
+    fun forgetFailure(context: Context) {
+        context.getSystemService(NotificationManager::class.java)?.cancel(FAILED_ID)
+    }
+
+    fun hide(context: Context) {
+        context.getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ID)
     }
 
     @RequiresApi(Build.VERSION_CODES.BAKLAVA)
@@ -93,10 +108,12 @@ object AirDropLiveUpdate {
                     .setOnlyAlertOnce(false)
                     .setStyle(Notification.BigTextStyle().bigText(d.fileName.ifBlank { "A file" }))
                     .addAction(
-                        Notification.Action.Builder(icon, "Decline", broadcast(context, 2, AirDropBroadcastReceiver.ACTION_DECLINE_REQUEST)).build()
+                        Notification.Action.Builder(icon, "Decline", answer(context, d.request, accept = false)).build()
                     )
                     .addAction(
-                        Notification.Action.Builder(icon, "Accept", broadcast(context, 1, AirDropBroadcastReceiver.ACTION_ACCEPT_REQUEST)).build()
+                        Notification.Action.Builder(icon, "Accept", answer(context, d.request, accept = true))
+                            .setAuthenticationRequired(true)   // on the lock screen, unlock first
+                            .build()
                     )
             }
             AirDropIslandOverlay.Stage.TRANSFER -> {
@@ -136,10 +153,10 @@ object AirDropLiveUpdate {
                 if (pct in 0..100) setProgress(pct) else setProgressIndeterminate(true)
             }
 
-    private fun broadcast(context: Context, req: Int, action: String): PendingIntent =
+    private fun answer(context: Context, request: Int, accept: Boolean): PendingIntent =
         PendingIntent.getBroadcast(
-            context, req,
-            Intent(context, AirDropBroadcastReceiver::class.java).setAction(action),
+            context, if (accept) 1 else 2,
+            AirDropBroadcastReceiver.answer(context, request, accept),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 

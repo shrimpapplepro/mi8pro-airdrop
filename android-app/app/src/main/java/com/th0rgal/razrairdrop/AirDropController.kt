@@ -4,10 +4,26 @@ import android.content.ComponentName
 import android.content.Context
 import android.service.quicksettings.TileService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.channels.trySendBlocking
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import kotlin.concurrent.thread
 
 /** Inferred device category used to pick the right icon in the UI. */
 enum class DeviceKind { PHONE, LAPTOP, TABLET, OTHER }
@@ -63,97 +79,121 @@ data class AirDropPeer(
         }
 }
 
+/** What somebody wants to send us. */
+data class IncomingRequest(
+    val id: Int,
+    val sender: String,
+    val mac: String?,
+    val items: List<String>,
+    /** Not every sender says it. */
+    val bytes: Long?,
+) {
+    /** "photo.jpg", or "photo.jpg and 2 more" */
+    val summary: String
+        get() = when (items.size) {
+            0 -> "A file"
+            1 -> items[0]
+            else -> "${items[0]} and ${items.size - 1} more"
+        }
+
+    companion object {
+        fun parse(json: JSONObject): IncomingRequest = IncomingRequest(
+            id = json.optInt("id", -1),
+            sender = json.optString("sender").trim(),
+            mac = macFromLinkLocal(json.optString("address")),
+            items = json.optJSONArray("items").strings(),
+            bytes = json.optLong("bytes", 0).takeIf { it > 0 },
+        )
+    }
+}
+
 data class AirDropState(
     val moduleInstalled: Boolean = true,
     val rootAvailable: Boolean = true,
     val driverLoaded: Boolean = false,
-    val awdlEnabled: Boolean = false,
-    val awdlStatus: String = "",
-    val standaloneRunning: Boolean = false,
-    val receiveRunning: Boolean = false,
-    val daemonRunning: Boolean = false,
+    /** The phone is in AirDrop mode. */
+    val radioRunning: Boolean = false,
+    /** "80 MHz", or "20 MHz" when the fast way isn't available. */
+    val link: String = "",
     val discoverable: Boolean = false,
     val mode: ReceiveMode = ReceiveMode.OFF,
     val preferredMode: ReceiveMode = ReceiveMode.ASK,
     val deviceName: String = "Mi 8 Pro",
     val downloadDir: String = "/sdcard/Download/AirDrop",
-    val channel: Int = 6,
-    val freq: Int = 2437,
-    val mac: String = "02:17:f2:60:00:02",
+    val channel: Int = 149,
+    val freq: Int = 5745,
     val autoStart: Boolean = false,
-    val pendingRequest: String = "",
+    val pending: IncomingRequest? = null,
     val lastError: String = "",
+    /** Radio addresses only; see [PeerNames]. */
     val peers: List<AirDropPeer> = emptyList(),
 )
 
-data class SendResult(
-    val ok: Boolean,
-    val message: String,
-)
+/** How a transfer to another device is going. [Done] is the last one. */
+sealed interface SendEvent {
+    /** The device was found and its user is being asked. */
+    data object Asking : SendEvent
+    data object Accepted : SendEvent
+    data class Progress(val bytes: Long, val total: Long) : SendEvent
+    data class Done(val ok: Boolean, val message: String = "") : SendEvent
+}
+
+internal fun JSONArray?.strings(): List<String> =
+    if (this == null) emptyList() else List(length()) { optString(it) }
+
+/**
+ * The radio address in an IPv6 link-local one, with or without brackets, scope and port
+ * (e.g. [fe80::1c57:dcff:fee0:54d7%41]:8770 -> 1e:57:dc:e0:54:d7).
+ */
+internal fun macFromLinkLocal(address: String): String? = runCatching {
+    val bare = address.removePrefix("[").substringBefore(']').substringBefore('%')
+    if (!bare.startsWith("fe80::", ignoreCase = true)) return null
+    val b = java.net.InetAddress.getByName(bare).address
+    if (b.size != 16 || b[11] != 0xff.toByte() || b[12] != 0xfe.toByte()) return null
+    listOf(b[8].toInt() xor 0x02, b[9].toInt(), b[10].toInt(), b[13].toInt(), b[14].toInt(), b[15].toInt())
+        .joinToString(":") { "%02x".format(it and 0xff) }
+}.getOrNull()
 
 object AirDropController {
-    private const val STATE_JSON_PATH = "/data/local/tmp/awdl/state.json"
-    private const val IPC_DIR_PATH = "/data/local/tmp/awdl/ipc"
-    private val CTL_CANDIDATES = listOf(
-        "/data/adb/modules/razr-airdrop/bin/airdropctl",
-        "/data/local/tmp/awdl/airdropctl",
-    )
+    private const val RUN_DIR = "/data/local/tmp/awdl"
+    private const val CTL = "/data/adb/modules/razr-airdrop/bin/airdropctl"
+    /** Devices that take AirDrop from us answer within a few seconds. */
+    private const val SILENT_AFTER_MS = 5_000L
+
+    private val _changes = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    /** Something in [readCachedState] is new. */
+    val changes: SharedFlow<Unit> = _changes
+
+    fun changed() {
+        _changes.tryEmit(Unit)
+    }
 
     private fun shellQuote(value: String): String =
         "'" + value.replace("'", "'\\''") + "'"
 
-    private fun resolveCtlCommand(subcommand: String): String {
-        val checks = CTL_CANDIDATES.joinToString(" || ") { path ->
-            "[ -x $path ] && exec $path $subcommand"
-        }
-        return "$checks || { echo '{\"module_missing\":true}'; exit 127; }"
-    }
+    private fun ctl(arguments: String): String =
+        "[ -x $CTL ] && exec $CTL $arguments; echo '{\"module_missing\":true}'; exit 127"
 
     private data class ExecOutput(val exitCode: Int, val stdout: String, val stderr: String)
 
-    /**
-     * Rootless IPC via airdropd (/data/local/tmp/awdl/ipc/<id>.req -> .resp/.rc).
-     * Returns null if the IPC directory is unavailable/unwritable or airdropd doesn't reply.
-     */
-    private suspend fun runViaIpc(subcommand: String, timeoutMs: Long = 20_000L): ExecOutput? =
-        withContext(Dispatchers.IO) {
-            val ipcDir = File(IPC_DIR_PATH)
-            if (!ipcDir.isDirectory || !ipcDir.canWrite()) return@withContext null
-            val id = "${System.currentTimeMillis()}-${(Math.random() * 1_000_000).toInt()}"
-            val tmpFile = File(ipcDir, "$id.tmp")
-            val reqFile = File(ipcDir, "$id.req")
-            val respFile = File(ipcDir, "$id.resp")
-            val rcFile = File(ipcDir, "$id.rc")
-            try {
-                tmpFile.writeText(subcommand)
-                if (!tmpFile.renameTo(reqFile)) {
-                    tmpFile.delete()
-                    return@withContext null
-                }
-                val deadline = System.currentTimeMillis() + timeoutMs
-                while (System.currentTimeMillis() < deadline) {
-                    if (respFile.exists()) {
-                        val out = respFile.readText().trim()
-                        val rc = runCatching { rcFile.readText().trim().toInt() }.getOrDefault(0)
-                        respFile.delete()
-                        rcFile.delete()
-                        return@withContext ExecOutput(rc, out, "")
-                    }
-                    Thread.sleep(100)
-                }
-                reqFile.delete()
-                null
-            } catch (_: Exception) {
-                tmpFile.delete()
-                reqFile.delete()
-                null
-            }
-        }
+    private suspend fun runCtl(arguments: String): ExecOutput = runRoot(ctl(arguments))
 
-    private suspend fun runCtl(subcommand: String, timeoutMs: Long = 20_000L): ExecOutput {
-        runViaIpc(subcommand, timeoutMs)?.let { return it }
-        return runRoot(resolveCtlCommand(subcommand))
-    }
+    /** Starts airdropctl with a command that ends when its input closes. */
+    internal fun start(arguments: String): Process =
+        ProcessBuilder("su", "-c", ctl("--attached $arguments")).redirectError(File("/dev/null")).start()
+
+    /**
+     * Each line that such a command prints. When nobody listens any more, its input closes,
+     * and it stops and lets go of the radio.
+     */
+    private fun lines(arguments: String): Flow<String> = callbackFlow {
+        val process = runCatching { start(arguments) }.getOrElse { close(); return@callbackFlow }
+        thread(name = "airdropctl") {
+            runCatching { process.inputStream.bufferedReader().forEachLine { trySendBlocking(it) } }
+            close()
+        }
+        awaitClose { runCatching { process.outputStream.close() } }
+    }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
 
     private suspend fun runRoot(command: String): ExecOutput = withContext(Dispatchers.IO) {
         try {
@@ -167,9 +207,9 @@ object AirDropController {
         }
     }
 
-    /** Fast non-root read of cached state.json written by airdropd/airdropctl. */
+    /** The state as airdropctl last wrote it, without root and at once. */
     fun readCachedState(): AirDropState? {
-        val file = File(STATE_JSON_PATH)
+        val file = File(RUN_DIR, "state.json")
         if (!file.canRead()) return null
         return runCatching { parseStateJson(file.readText()) }.getOrNull()
     }
@@ -179,11 +219,8 @@ object AirDropController {
         return parseCommandState(res)
     }
 
-    suspend fun loadDriver(force: Boolean = false): AirDropState {
-        val arg = if (force) "load --force" else "load"
-        val res = runCtl(arg, timeoutMs = 30_000L)
-        return parseCommandState(res)
-    }
+    /** Checks the kernel, and enters AirDrop mode anew if the phone is in it. */
+    suspend fun reloadDriver(): AirDropState = parseCommandState(runCtl("load"))
 
     suspend fun toggle(context: Context? = null): AirDropState {
         val res = runCtl("toggle")
@@ -216,138 +253,80 @@ object AirDropController {
         return parseCommandState(res)
     }
 
-    suspend fun ensureRadio(): AirDropState {
-        val res = runCtl("ensure-radio")
-        return parseCommandState(res)
-    }
+    /** The devices around: all of them again whenever that changes, for [seconds]. */
+    fun search(context: Context, seconds: Int): Flow<List<AirDropPeer>> = channelFlow {
+        val found = linkedMapOf<String, AirDropPeer>()
+        var silent = emptyList<AirDropPeer>()
+        suspend fun tell() = send(found.values + silent.filter { it.id !in found })
 
-    suspend fun releaseRadio(): AirDropState {
-        val res = runCtl("release-radio")
-        return parseCommandState(res)
-    }
-
-    suspend fun browse(seconds: Int = 5): Pair<List<AirDropPeer>, String?> {
-        val res = runCtl("browse $seconds", timeoutMs = (seconds + 15) * 1000L)
-        if (res.exitCode == 127) {
-            return emptyList<AirDropPeer>() to "Magisk module razr-airdrop is not installed."
-        }
-        if (res.exitCode == -1) {
-            return emptyList<AirDropPeer>() to "Root (su) is unavailable."
-        }
-        val jsonLine = extractJsonLine(res.stdout) ?: return emptyList<AirDropPeer>() to (
-            res.stderr.ifBlank { res.stdout.ifBlank { "No response from airdropctl browse" } }
-        )
-        return runCatching {
-            val obj = JSONObject(jsonLine)
-            val merged = linkedMapOf<String, AirDropPeer>()
-
-            // 1. Parse owly browse output lines (AirDrop /Discover responders)
-            val rawLines = obj.optJSONArray("raw_lines") ?: JSONArray()
-            val macRegex = Regex("([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
-            val ipv6LinkLocalRegex = Regex("\\[?(fe80::[0-9a-fA-F:]+)(?:%[^\\]\\s:]+)?\\]?(?::\\d+)?", RegexOption.IGNORE_CASE)
-            // Noise prefixes that owly sometimes emits before or after the peer name
-            val noiseLinePrefix = Regex("^(trying AWDL peer|using fixed-channel|waiting for|no AirDrop)", RegexOption.IGNORE_CASE)
-            for (i in 0 until rawLines.length()) {
-                val line = rawLines.optString(i).trim()
-                if (line.isBlank()) continue
-                if (noiseLinePrefix.containsMatchIn(line)) continue
-
-                val explicitMac = macRegex.find(line)?.groupValues?.get(1)?.lowercase()
-                val ipv6Match = ipv6LinkLocalRegex.find(line)?.groupValues?.get(1)
-                val mac = explicitMac ?: ipv6Match?.let { eui64MacFromLinkLocal(it) }
-
-                // owly browse lines: "<Name>\t[fe80::...]:port  flags=0x…"  OR
-                //                   "<Name>  <fe80::…>  flags=0x…"
-                // Strip addresses / flags; take the leading human-readable name.
-                val cleanedName = line
-                    .replace(ipv6LinkLocalRegex, "")
-                    .replace(Regex("flags=0x[0-9a-fA-F]+", RegexOption.IGNORE_CASE), "")
-                    .replace(macRegex, "")
-                    // Split on first tab to isolate name in tab-separated formats
-                    .substringBefore('\t')
-                    .replace(Regex("\\s+"), " ")
-                    .trim(' ', '\t', '-', '(', ')', ':', '[', ']')
-                    .replace("\"", "")
-                    .trim()
-
-                val name = cleanedName.ifBlank { mac ?: line }
-                val key = mac ?: name
-                merged[key] = AirDropPeer(
-                    id = key,
-                    name = name,
-                    mac = mac,
-                    rssi = null,
-                    discoveredViaAirDrop = true,
-                    kind = inferDeviceKind(name),
-                )
+        val radios = launch {
+            delay(SILENT_AFTER_MS)
+            while (true) {
+                silent = radioPeers(context)
+                tell()
+                delay(1_000)
             }
+        }
+        lines("browse $seconds").collect { line ->
+            val event = runCatching { JSONObject(line) }.getOrNull() ?: return@collect
+            if (event.optString("event") != "receiver") return@collect
+            val mac = macFromLinkLocal(event.optString("address"))
+            val name = event.optString("name").trim()
+            val id = mac ?: event.optString("id")
+            PeerNames.put(context, mac, name)
+            found[id] = AirDropPeer(id, name, mac, rssi = null, discoveredViaAirDrop = true, kind = inferDeviceKind(name))
+            tell()
+        }
+        radios.cancel()
+    }.distinctUntilChanged()
 
-            // 2. Merge AWDL peers from peers.txt (enriches MAC / RSSI and ensures raw AWDL peers appear)
-            val peersArr = obj.optJSONArray("peers") ?: JSONArray()
-            for (i in 0 until peersArr.length()) {
-                val p = peersArr.optJSONObject(i) ?: continue
-                val mac = p.optString("mac").trim().lowercase()
-                if (mac.isBlank()) continue
-                val name = p.optString("name").trim()
-                val rssi = if (p.isNull("rssi")) null else p.optInt("rssi")
-                val existing = merged[mac]
-                if (existing != null) {
-                    // Prefer the AirDrop-discovered human name; enrich with RSSI from peers.txt
-                    val bestName = existing.name.ifBlank { name }
-                    merged[mac] = existing.copy(
-                        name = bestName,
-                        rssi = rssi ?: existing.rssi,
-                        kind = inferDeviceKind(bestName),
-                    )
-                } else {
-                    merged[mac] = AirDropPeer(
-                        id = mac,
-                        name = name,
-                        mac = mac,
-                        rssi = rssi,
-                        discoveredViaAirDrop = false,
-                        kind = inferDeviceKind(name),
-                    )
+    /** Everything on the radio, whether it takes AirDrop from us or not. */
+    private suspend fun radioPeers(context: Context): List<AirDropPeer> = withContext(Dispatchers.IO) {
+        runCatching { File(RUN_DIR, "peers.txt").readLines() }.getOrDefault(emptyList())
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .map { mac -> radioPeer(mac, PeerNames.get(context, mac)) }
+    }
+
+    private fun radioPeer(mac: String, name: String) =
+        AirDropPeer(id = mac, name = name, mac = mac, rssi = null, kind = inferDeviceKind(name))
+
+    /** Sends files or a link. */
+    fun send(peer: AirDropPeer, files: List<String>, url: String?): Flow<SendEvent> = flow {
+        val to = if (peer.mac.isNullOrBlank()) "--to ${shellQuote(peer.id)}" else "--mac ${shellQuote(peer.mac)}"
+        val what = if (url != null) "--url ${shellQuote(url)}" else "-- " + files.joinToString(" ") { shellQuote(it) }
+        var done = false
+        lines("send $to $what").collect { line ->
+            val event = runCatching { JSONObject(line) }.getOrNull() ?: return@collect
+            when (event.optString("event")) {
+                "receiver" -> emit(SendEvent.Asking)
+                "accepted" -> emit(SendEvent.Accepted)
+                "progress" -> emit(SendEvent.Progress(event.optLong("bytes"), event.optLong("total")))
+                "delivered" -> { done = true; emit(SendEvent.Done(true)) }
+                "declined" -> {
+                    done = true
+                    emit(SendEvent.Done(false, if (event.optBoolean("unanswered")) "Nobody answered." else "They declined."))
                 }
+                "failed" -> { done = true; emit(SendEvent.Done(false, friendlySendError(event.optString("reason")))) }
             }
-            merged.values.toList() to null
-        }.getOrElse { e ->
-            emptyList<AirDropPeer>() to (e.message ?: "Failed to parse browse output")
         }
+        if (!done) emit(SendEvent.Done(false, "AirDrop stopped unexpectedly. Try again."))
     }
 
-    suspend fun sendFiles(peer: AirDropPeer, filePaths: List<String>): SendResult {
-        if (filePaths.isEmpty()) return SendResult(false, "No files to send")
-        val targetArgs = when {
-            !peer.mac.isNullOrBlank() -> "--mac ${shellQuote(peer.mac)}"
-            peer.name.isNotBlank() -> "--to ${shellQuote(peer.name)}"
-            else -> ""
-        }
-        val quotedFiles = filePaths.joinToString(" ") { shellQuote(it) }
-        val res = runCtl("send $targetArgs -- $quotedFiles", timeoutMs = 120_000L)
-        return parseSendResult(res)
+    /** Answers a request, and has the pill follow. */
+    suspend fun answer(context: Context, id: Int, accept: Boolean): Boolean {
+        val island = AirDropIslandOverlay.get(context)
+        if (accept) island.accepted(id) else island.hideRequest(id)
+        val ok = runCtl("${if (accept) "accept" else "decline"} $id").exitCode == 0
+        if (!ok) island.hideRequest(id)
+        changed()
+        requestTileSync(context)
+        return ok
     }
 
-    suspend fun sendUrl(peer: AirDropPeer, url: String): SendResult {
-        val targetArgs = when {
-            !peer.mac.isNullOrBlank() -> "--mac ${shellQuote(peer.mac)}"
-            peer.name.isNotBlank() -> "--to ${shellQuote(peer.name)}"
-            else -> ""
-        }
-        val res = runCtl("send $targetArgs --url ${shellQuote(url)}", timeoutMs = 45_000L)
-        return parseSendResult(res)
-    }
-
-    suspend fun acceptIncoming(context: Context? = null): Boolean {
-        val res = runCtl("accept")
-        context?.let { requestTileSync(it) }
-        return res.exitCode == 0
-    }
-
-    suspend fun declineIncoming(context: Context? = null): Boolean {
-        val res = runCtl("decline")
-        context?.let { requestTileSync(it) }
-        return res.exitCode == 0
+    /** Adds a received link to the list next to the files. */
+    suspend fun saveLink(sender: String, url: String) {
+        runCtl("save-link ${shellQuote(sender)} ${shellQuote(url)}")
     }
 
     suspend fun readLogs(): String {
@@ -364,22 +343,25 @@ object AirDropController {
         }
     }
 
-    private fun parseSendResult(res: ExecOutput): SendResult {
-        val jsonLine = extractJsonLine(res.stdout)
-        if (jsonLine != null) {
-            runCatching {
-                val obj = JSONObject(jsonLine)
-                val ok = obj.optBoolean("ok", res.exitCode == 0)
-                val msg = obj.optString("output")
-                    .ifBlank { obj.optString("error") }
-                    .ifBlank { if (ok) "Sent via AirDrop" else "Transfer failed (exit ${res.exitCode})" }
-                return SendResult(ok, msg)
-            }
+    /** Turn owly's last error line into something a person can act on. */
+    fun friendlySendError(raw: String): String {
+        val r = raw.lowercase()
+        return when {
+            "doesn't list us" in r || "does not list us" in r ->
+                "It only accepts AirDrop from its contacts. Ask them to set AirDrop to Everyone for 10 minutes, then try again."
+            "timed out" in r || "open its port" in r || "no receiver" in r || "looking for" in r ->
+                "Couldn't reach it. Make sure it's awake with AirDrop on, then try again."
+            else -> raw.lines().lastOrNull { it.isNotBlank() }?.take(140) ?: "Transfer failed"
         }
-        val fallback = (res.stdout + "\n" + res.stderr).trim()
-            .ifBlank { if (res.exitCode == 0) "Sent via AirDrop" else "Transfer failed (exit ${res.exitCode})" }
-        return SendResult(res.exitCode == 0, fallback)
     }
+
+    /** What `airdropctl hold` says first: the state. */
+    internal fun parseHoldState(started: Boolean, line: String?): AirDropState = parseCommandState(
+        when {
+            !started || line == null -> ExecOutput(-1, "", "")
+            else -> ExecOutput(0, line, "")
+        }
+    )
 
     private fun parseCommandState(res: ExecOutput): AirDropState {
         if (res.exitCode == -1) {
@@ -409,65 +391,25 @@ object AirDropController {
     private fun extractJsonLine(text: String): String? =
         text.lineSequence().map { it.trim() }.lastOrNull { it.startsWith("{") && it.endsWith("}") }
 
-    /**
-     * Derive the 6-byte MAC address from an EUI-64 IPv6 link-local address
-     * (e.g. fe80::1c57:dcff:fee0:54d7 -> 1e:57:dc:e0:54:d7).
-     */
-    private fun eui64MacFromLinkLocal(addr: String): String? = runCatching {
-        val bytes = java.net.InetAddress.getByName(addr).address
-        if (bytes.size != 16) return null
-        if ((bytes[11].toInt() and 0xff) != 0xff || (bytes[12].toInt() and 0xff) != 0xfe) return null
-        val b0 = (bytes[8].toInt() and 0xff) xor 0x02
-        val b1 = bytes[9].toInt() and 0xff
-        val b2 = bytes[10].toInt() and 0xff
-        val b3 = bytes[13].toInt() and 0xff
-        val b4 = bytes[14].toInt() and 0xff
-        val b5 = bytes[15].toInt() and 0xff
-        "%02x:%02x:%02x:%02x:%02x:%02x".format(b0, b1, b2, b3, b4, b5)
-    }.getOrNull()
-
     private fun parseStateJson(raw: String): AirDropState {
         val obj = JSONObject(raw)
-        val peersArr = obj.optJSONArray("peers") ?: JSONArray()
-        val peers = buildList {
-            for (i in 0 until peersArr.length()) {
-                val p = peersArr.optJSONObject(i) ?: continue
-                val mac = p.optString("mac").trim()
-                if (mac.isNotBlank()) {
-                    val name = p.optString("name").trim()
-                    add(
-                        AirDropPeer(
-                            id = mac,
-                            name = name,
-                            mac = mac,
-                            rssi = if (p.isNull("rssi")) null else p.optInt("rssi"),
-                            kind = inferDeviceKind(name),
-                        )
-                    )
-                }
-            }
-        }
+        val peers = obj.optJSONArray("peers") ?: JSONArray()
         return AirDropState(
-            moduleInstalled = true,
-            rootAvailable = true,
-            driverLoaded = obj.optBoolean("driver_loaded", false),
-            awdlEnabled = obj.optBoolean("awdl_enabled", false),
-            awdlStatus = obj.optString("awdl_status", ""),
-            standaloneRunning = obj.optBoolean("standalone_running", false),
-            receiveRunning = obj.optBoolean("receive_running", false),
-            daemonRunning = obj.optBoolean("daemon_running", false),
-            discoverable = obj.optBoolean("discoverable", false),
-            mode = ReceiveMode.fromWire(obj.optString("mode", "off")),
+            driverLoaded = obj.optBoolean("driver_loaded"),
+            radioRunning = obj.optBoolean("standalone_running"),
+            link = obj.optString("link"),
+            discoverable = obj.optBoolean("discoverable"),
+            mode = ReceiveMode.fromWire(obj.optString("mode")),
             preferredMode = ReceiveMode.fromWire(obj.optString("preferred_mode", "ask")),
             deviceName = obj.optString("device_name", "Mi 8 Pro"),
             downloadDir = obj.optString("download_dir", "/sdcard/Download/AirDrop"),
-            channel = obj.optInt("channel", 6),
-            freq = obj.optInt("freq", 2437),
-            mac = obj.optString("mac", "02:17:f2:60:00:02"),
-            autoStart = obj.optBoolean("auto_start", false),
-            pendingRequest = obj.optString("pending_request", ""),
-            lastError = obj.optString("last_error", ""),
-            peers = peers,
+            channel = obj.optInt("channel", 149),
+            freq = obj.optInt("freq", 5745),
+            autoStart = obj.optBoolean("auto_start"),
+            pending = obj.optJSONObject("pending")?.let(IncomingRequest::parse),
+            lastError = obj.optString("last_error"),
+            peers = List(peers.length()) { peers.getJSONObject(it).getString("mac").lowercase() }
+                .map { radioPeer(it, "") },
         )
     }
 }
